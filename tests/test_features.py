@@ -342,6 +342,16 @@ def test_feature_set_refuses_mistakes():
     assert np.isnan(Feature("beta", partial(lib.beta, days=2), 3, needs_market=True).compute(x)).all()
 
 
+def test_feature_output_is_a_private_copy():
+    x = prepare(closes_panel([1, 2, 0, 4]))           # a zero close makes the next return infinite
+    before = x.r_cc.copy()
+    assert np.isnan(Feature("raw", lambda x: x.r_cc, 2).compute(x)[3])
+    assert same(x.r_cc, before)                       # the shared input keeps its infinity
+    frozen = np.full(x.n, np.inf)
+    frozen.flags.writeable = False                    # as pandas copy-on-write can hand back
+    assert np.isnan(Feature("frozen", lambda x: frozen, 1).compute(x)).all()
+
+
 def test_subset_and_describe():
     features = default_features()
     small = features.subset(["ret_5", "ret_5_csr", "beta_63_csr"])

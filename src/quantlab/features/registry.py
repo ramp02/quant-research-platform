@@ -43,7 +43,8 @@ class Feature:
         if self.needs_market and x.mkt_lr is None:
             return np.full(x.n, np.nan)
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            values = np.asarray(self.fn(x), dtype=float)
+            # a copy: the result may be read-only (pandas copy-on-write) or one of the shared inputs
+            values = np.array(self.fn(x), dtype=float)
         if values.shape != (x.n,):
             raise ValueError(f"feature {self.name} returned shape {values.shape}, expected ({x.n},)")
         values[np.isinf(values)] = np.nan

@@ -157,8 +157,8 @@ def make_labels(panel: pd.DataFrame, spec: LabelSpec, benchmark: str | None = No
             label = ret.copy()
         has = exit_bar >= 0
         dates = x.dates.to_numpy("datetime64[ns]")
-        entry = np.full(x.n, np.datetime64("NaT"), dtype="datetime64[ns]")
-        t1 = np.full(x.n, np.datetime64("NaT"), dtype="datetime64[ns]")
+        entry = np.full(x.n, np.datetime64("NaT", "ns"))
+        t1 = np.full(x.n, np.datetime64("NaT", "ns"))
         bars = np.arange(x.n)
         entry[has] = dates[np.minimum(bars[has] + 1, x.n - 1)]
         t1[has] = dates[exit_bar[has]]

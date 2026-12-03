@@ -211,7 +211,7 @@ todays_features = live.update(todays_bars)         # identical to what research 
 
 ## Testing
 
-**96 tests** (plus a live Yahoo test, run with `pytest -m network`), run on every push by GitHub Actions:
+**97 tests** (plus a live Yahoo test, run with `pytest -m network`), run on every push by GitHub Actions:
 
 - **Adjustment:** hand-worked splits, dividends, same-day split and dividend, non-trading ex-dates,
   and a **property-based test** (Hypothesis, 200 random price paths with random splits and
