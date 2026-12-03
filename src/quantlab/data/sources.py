@@ -108,4 +108,5 @@ class SyntheticSource:
             "volume": volume,
         })
         actions_df = pd.DataFrame(actions, columns=["date", "kind", "value"])
+        actions_df["date"] = pd.to_datetime(actions_df["date"]).astype("datetime64[ns]")
         return bars, actions_df
