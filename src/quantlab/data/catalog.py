@@ -10,8 +10,11 @@ Nothing is loaded or copied: DuckDB reads the Parquet files in place. The catalo
 ``vendor_actions_asof(ts)``    corporate actions exactly as the vendor reported them
 ``corrections``                reviewed fixes for vendor errors (``corrections.csv``, in git)
 ``adjusted_asof(ts)``          bars with split- and dividend-adjusted prices, as known at ``ts``
-``bars``, ``actions``,         the same three, as known now
-``adjusted``
+``panel_asof(ts)``             as-traded bars with each bar's split ratio and dividend (the input to
+                               features and labels; an action counts on the first bar on or after
+                               its ex-date)
+``bars``, ``actions``,         the same four, as known now
+``adjusted``, ``panel``
 ``returns``                    a holder's exact daily total return (simple and log), counting
                                split shares and dividend cash (see :mod:`quantlab.data.adjust`)
 =============================  =================================================================
@@ -113,27 +116,44 @@ CREATE OR REPLACE MACRO adjusted_asof(as_of) AS TABLE
     FROM b
     ASOF LEFT JOIN suffix f ON b.symbol = f.symbol AND b.date < f.date;
 
+-- each bar's corporate actions: an action counts on the first bar on or after its ex-date
+-- (actions dated before a symbol's first stored bar are left out: they have nothing to act on)
+CREATE OR REPLACE MACRO bar_events_asof(as_of) AS TABLE
+    WITH b AS (SELECT symbol, date FROM bars_asof(as_of)),
+    firsts AS (SELECT symbol, min(date) AS first FROM b GROUP BY symbol),
+    known AS (
+        SELECT x.symbol, x.date, x.kind, x.value
+        FROM actions_asof(as_of) x JOIN firsts f ON f.symbol = x.symbol AND x.date >= f.first
+    ),
+    on_bar AS (
+        SELECT b.symbol, b.date, k.kind, k.value
+        FROM known k ASOF JOIN b ON k.symbol = b.symbol AND k.date <= b.date
+    )
+    SELECT symbol, date,
+           coalesce(product(value) FILTER (WHERE kind = 'split'), 1) AS split_ratio,
+           coalesce(sum(value) FILTER (WHERE kind = 'dividend'), 0) AS dividend
+    FROM on_bar GROUP BY ALL;
+
+-- as-traded bars with each bar's split ratio and dividend: everything the features and labels need
+CREATE OR REPLACE MACRO panel_asof(as_of) AS TABLE
+    SELECT b.symbol, b.date, b.open, b.high, b.low, b.close, b.volume,
+           coalesce(e.split_ratio, 1.0) AS split_ratio, coalesce(e.dividend, 0.0) AS dividend
+    FROM bars_asof(as_of) b
+    LEFT JOIN bar_events_asof(as_of) e ON e.symbol = b.symbol AND e.date = b.date;
+
 CREATE OR REPLACE VIEW bars AS SELECT * FROM bars_asof({FOREVER});
 CREATE OR REPLACE VIEW actions AS SELECT * FROM actions_asof({FOREVER});
 CREATE OR REPLACE VIEW adjusted AS SELECT * FROM adjusted_asof({FOREVER});
+CREATE OR REPLACE VIEW panel AS SELECT * FROM panel_asof({FOREVER});
 CREATE OR REPLACE VIEW returns AS
-    WITH on_bar AS (                    -- each action, on the first bar on or after its ex-date
-        SELECT b.symbol, b.date, a.kind, a.value
-        FROM actions a ASOF JOIN bars b ON a.symbol = b.symbol AND a.date <= b.date
-    ),
-    per_bar AS (
+    WITH r AS (                         -- a holder's exact total return: s * (C_t + D) / C_(t-1)
         SELECT symbol, date,
-               coalesce(product(value) FILTER (WHERE kind = 'split'), 1) AS split_ratio,
-               coalesce(sum(value) FILTER (WHERE kind = 'dividend'), 0) AS dividend
-        FROM on_bar GROUP BY ALL
-    ),
-    r AS (                              -- a holder's exact total return: s * (C_t + D) / C_(t-1)
-        SELECT x.symbol, x.date, x.adj_close,
-               coalesce(p.split_ratio, 1) * (x.close + coalesce(p.dividend, 0))
-                   / lag(x.close) OVER (PARTITION BY x.symbol ORDER BY x.date) - 1 AS simple_return
-        FROM adjusted x LEFT JOIN per_bar p ON p.symbol = x.symbol AND p.date = x.date
+               split_ratio * (close + dividend)
+                   / lag(close) OVER (PARTITION BY symbol ORDER BY date) - 1 AS simple_return
+        FROM panel
     )
-    SELECT symbol, date, adj_close, simple_return, ln(1 + simple_return) AS log_return FROM r;
+    SELECT r.symbol, r.date, x.adj_close, r.simple_return, ln(1 + r.simple_return) AS log_return
+    FROM r JOIN adjusted x ON x.symbol = r.symbol AND x.date = r.date;
 """
 
 

@@ -76,3 +76,72 @@ def yahoo_view(bars: pd.DataFrame, actions: pd.DataFrame, tz: str = "America/New
 @pytest.fixture
 def rng() -> np.random.Generator:
     return np.random.default_rng(1234)
+
+
+# ------------------------------------------------------------------ Stage 2: panels
+
+
+PANEL_SYMBOLS = ["AAA", "BBB", "CCC", "DDD", "SPY"]
+
+
+@pytest.fixture(scope="session")
+def synthetic_panel(tmp_path_factory) -> pd.DataFrame:
+    """Four stocks and SPY over ten years, through the store and catalog like real data. A low
+    split threshold gives every stock several splits; dividends go ex every quarter."""
+    from quantlab.data.catalog import Catalog
+    from quantlab.features import load_panel
+
+    root = tmp_path_factory.mktemp("panel")
+    store = ParquetStore(root)
+    source = SyntheticSource(seed=5, split_above=120)
+    for symbol in PANEL_SYMBOLS:
+        store.ingest(source.fetch(symbol, "2000-01-01", "2009-12-31"), source="synthetic")
+    with Catalog(root) as cat:
+        return load_panel(cat)
+
+
+@pytest.fixture(scope="session")
+def synthetic_features(synthetic_panel) -> pd.DataFrame:
+    from quantlab.features import default_features
+
+    return default_features().compute(synthetic_panel, benchmark="SPY")
+
+
+def panel_frame(rows: list[tuple], symbol: str = "X", start: str = "2024-01-01") -> pd.DataFrame:
+    """A one-symbol panel on consecutive weekdays from rows of
+    (open, high, low, close, volume, split_ratio, dividend)."""
+    from quantlab.features.inputs import normalize_panel
+
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume", "split_ratio", "dividend"])
+    df.insert(0, "date", pd.bdate_range(start, periods=len(rows)))
+    df.insert(0, "symbol", symbol)
+    return normalize_panel(df)
+
+
+def closes_panel(closes, symbol: str = "X", start: str = "2024-01-01", volume: float = 1e6) -> pd.DataFrame:
+    """A panel where every bar opens, trades and closes at one price, with no corporate actions."""
+    return panel_frame([(c, c, c, c, volume, 1.0, 0.0) for c in closes], symbol, start)
+
+
+def gbm_panel(symbols: int, days: int, seed: int, benchmark: str = "SPY") -> pd.DataFrame:
+    """Independent driftless random walks with overnight and intraday moves. Nothing observable at
+    any close says anything about later returns, so no honest feature can predict them."""
+    from quantlab.features.inputs import normalize_panel
+
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range("2001-01-01", periods=days)
+    frames = []
+    for name in [f"S{i:02d}" for i in range(symbols)] + [benchmark]:
+        vol = rng.uniform(0.15, 0.6) / np.sqrt(252)
+        steps = np.empty(2 * days)
+        steps[0::2] = rng.standard_normal(days) * vol * 0.5     # overnight
+        steps[1::2] = rng.standard_normal(days) * vol * 0.85    # open to close
+        path = np.log(rng.uniform(20, 200)) + np.cumsum(steps)
+        opens, closes = np.exp(path[0::2]), np.exp(path[1::2])
+        wick = np.abs(rng.standard_normal((2, days))) * vol * 0.3
+        frames.append(pd.DataFrame({
+            "symbol": name, "date": dates, "open": opens, "close": closes,
+            "high": np.maximum(opens, closes) * np.exp(wick[0]), "low": np.minimum(opens, closes) * np.exp(-wick[1]),
+            "volume": rng.lognormal(13, 0.5, days).round(), "split_ratio": 1.0, "dividend": 0.0,
+        }))
+    return normalize_panel(pd.concat(frames, ignore_index=True))
