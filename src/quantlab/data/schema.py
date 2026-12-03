@@ -61,6 +61,12 @@ class SymbolData:
     actions: pd.DataFrame                   # date, kind, value
     checks: dict[str, float] = field(default_factory=dict)  # source-specific validation results
 
+    def __post_init__(self) -> None:
+        # One date resolution whatever produced the frames (pandas 3 defaults to microseconds).
+        for frame in (self.bars, self.actions):
+            frame["date"] = pd.to_datetime(frame["date"]).astype("datetime64[ns]")
+        self.start, self.end = pd.Timestamp(self.start), pd.Timestamp(self.end)
+
 
 def empty_bars() -> pd.DataFrame:
     return pd.DataFrame({
