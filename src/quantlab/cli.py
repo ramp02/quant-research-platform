@@ -16,6 +16,10 @@
     quantlab backtest rank mom_12_1 --top 6              long the top names by a feature
     quantlab backtest sweep                              80 variants, each with its deflated Sharpe
 
+    quantlab model train lightgbm                        walk-forward training, scores, backtest, MLflow
+    quantlab model validate lightgbm                     four validation schemes side by side
+    quantlab model runs                                  every tracked run (the ledger of trials)
+
 ``--data DIR`` (or the ``QUANTLAB_DATA`` environment variable) picks the store; the default is
 ``./data``. ``--source synthetic`` uses generated data, no network needed.
 """
@@ -32,6 +36,7 @@ import pandas as pd
 
 from . import dataset, evaluate
 from .backtest import Backtest, BuyAndHold, CostModel, DataFeed, EqualWeight, RankStrategy, sweep
+from .backtest.metrics import deflated_sharpe, expected_max_sharpe
 from .data import quality
 from .data.catalog import Catalog
 from .data.loader import Loader
@@ -41,6 +46,7 @@ from .data.yahoo import YahooSource
 from .features import default_features, load_panel, lookback_audit, truncation_audit
 from .features.audit import default_cuts
 from .labels import KINDS, LabelSpec
+from .models import MODELS, PurgedKFold, ShuffledKFold, WalkForward, cross_validate, walk_forward
 
 #: A default research universe: liquid large caps across sectors, plus the S&P 500 ETF as benchmark.
 DEFAULT_UNIVERSE = [
@@ -138,6 +144,33 @@ def main(argv: list[str] | None = None) -> int:
         if q is not grid:
             q.add_argument("--save", default=None, help="write the result to this directory")
 
+    p = sub.add_parser("model", help="train models walk-forward, compare validation schemes, list tracked runs")
+    msub = p.add_subparsers(dest="action", required=True)
+    train = msub.add_parser("train", help="walk-forward training, out-of-sample scores and a backtest, in MLflow")
+    validate = msub.add_parser("validate", help="the same model under four validation schemes, to see the leak")
+    runs = msub.add_parser("runs", help="every tracked run with its scores")
+    for q in (train, validate):
+        q.add_argument("model", choices=list(MODELS))
+        q.add_argument("--label", choices=KINDS, default="demeaned")
+        q.add_argument("--horizon", type=int, default=21, help="bars from entry to exit")
+        q.add_argument("--every", type=int, default=252, help="sessions between retrains")
+        q.add_argument("--min-train", type=int, default=1260, help="sessions of history before the first prediction")
+        q.add_argument("--window", type=int, default=None, help="train on the last N sessions only (default: all)")
+        q.add_argument("--stride", type=int, default=1, help="train on every Nth date (labels overlap anyway)")
+        q.add_argument("--top", type=int, default=6, help="names to buy")
+        q.add_argument("--bottom", type=int, default=0 if q is train else 6, help="names to short (0: long only)")
+        q.add_argument("--rebalance", type=int, default=21, help="sessions between rebalances")
+        q.add_argument("--capital", type=float, default=1_000_000)
+        q.add_argument("--costs", choices=["default", "free"], default="default")
+        q.add_argument("--benchmark", default="SPY", help="market benchmark ('none' drops market features)")
+        q.add_argument("--as-of", default=None, help="use the data as it was known at this UTC time")
+    train.add_argument("--save", default=None, help="also write the experiment to this directory")
+    train.add_argument("--no-track", action="store_true", help="do not record the run in MLflow")
+    validate.add_argument("--folds", type=int, default=5)
+    validate.add_argument("--embargo", type=int, default=None, help="sessions after each test fold (default: horizon)")
+    for q in (train, runs):
+        q.add_argument("--experiment", default="quantlab", help="MLflow experiment (one per data set and period)")
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(message)s")
     pd.set_option("display.width", 200)
@@ -176,6 +209,8 @@ def main(argv: list[str] | None = None) -> int:
             return _features(args, cat)
         elif args.command == "backtest":
             return _backtest(args, cat)
+        elif args.command == "model":
+            return _model(args, cat)
     return 0
 
 
@@ -184,6 +219,19 @@ def _panel(cat: Catalog, as_of: str | None) -> tuple[pd.DataFrame, pd.Timestamp]
     when = pd.Timestamp(as_of) if as_of else pd.Timestamp.now(tz="UTC")
     when = when.tz_localize("UTC") if when.tz is None else when
     return load_panel(cat, as_of=when), when
+
+
+def _feature_set(panel: pd.DataFrame, benchmark: str | None):
+    """The default features, without the market ones when there is no benchmark; None (with a
+    message) if the benchmark is missing from the store."""
+    features = default_features()
+    if benchmark is None:
+        return features.subset([f.name for f in features.features if not f.needs_market]
+                               + [c.name for c in features.cross_sectional])
+    if benchmark not in set(panel["symbol"]):
+        print(f"Benchmark {benchmark} is not in the store: fetch it, or pass --benchmark none.", file=sys.stderr)
+        return None
+    return features
 
 
 def _features(args: argparse.Namespace, cat: Catalog) -> int:
@@ -322,3 +370,123 @@ def _backtest(args: argparse.Namespace, cat: Catalog) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _tracker(args: argparse.Namespace):
+    from .models.tracking import Tracker
+
+    return Tracker(Path(args.data) / "mlflow", args.experiment)
+
+
+def _model(args: argparse.Namespace, cat: Catalog) -> int:
+    if args.action == "runs":
+        runs = _tracker(args).runs()
+        if runs.empty:
+            print("No tracked runs yet: try 'quantlab model train ridge'.")
+            return 0
+        columns = [c for c in ("run", "started", "ic", "ic_t", "sharpe", "sharpe_before_costs", "cagr", "max_drawdown")
+                   if c in runs]
+        table = runs[columns].copy()
+        table["started"] = table["started"].dt.strftime("%Y-%m-%d %H:%M")
+        print(table.to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+        sharpes = runs["sharpe"].dropna() / 252 ** 0.5 if "sharpe" in runs else pd.Series(dtype=float)
+        if len(sharpes) > 1:
+            luck = expected_max_sharpe(len(sharpes), float(sharpes.var(ddof=1))) * 252 ** 0.5
+            print(f"\n{len(sharpes)} trials. With Sharpe ratios this spread out, the best of {len(sharpes)} "
+                  f"strategies with no skill would be expected to reach {luck:.2f}.")
+        return 0
+
+    panel, as_of = _panel(cat, args.as_of)
+    if panel.empty:
+        print(f"No data as of {as_of}: run 'quantlab fetch' first.", file=sys.stderr)
+        return 1
+    benchmark = None if args.benchmark.lower() == "none" else args.benchmark
+    features = _feature_set(panel, benchmark)
+    if features is None:
+        return 1
+    computed = features.compute(panel, benchmark=benchmark)
+    label = LabelSpec(args.label, args.horizon)
+    data = dataset.build(panel, features, label, benchmark=benchmark, info={"data_as_of": as_of.isoformat()},
+                         features=computed)
+    if len(data) == 0:
+        print("No rows: the history is too short for the features' warm-up.", file=sys.stderr)
+        return 1
+    model = MODELS[args.model]()
+    walk = WalkForward(every=args.every, min_train=args.min_train, window=args.window)
+    exclude = (benchmark,) if benchmark else ()
+    settings = dict(costs=CostModel() if args.costs == "default" else CostModel.free(), capital=args.capital,
+                    benchmark=benchmark)
+
+    def backtest(experiment, start, end=None):
+        strategy = RankStrategy("prediction", top=args.top, bottom=args.bottom, every=args.rebalance, exclude=exclude)
+        return Backtest(panel, strategy, signals=experiment.signals(), start=start, end=end, **settings).run()
+
+    if args.action == "validate":
+        embargo = args.horizon if args.embargo is None else args.embargo
+        schemes = [("shuffled k-fold", ShuffledKFold(args.folds)),
+                   ("k-fold by date", PurgedKFold(args.folds, purge=False)),
+                   ("purged k-fold", PurgedKFold(args.folds, embargo=embargo)),
+                   ("walk-forward", walk)]
+        try:
+            runs = {name: walk_forward(model, data, splitter, features=computed, stride=args.stride)
+                    if isinstance(splitter, WalkForward) else cross_validate(model, data, splitter, features=computed)
+                    for name, splitter in schemes}
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 1
+        start, end = runs["walk-forward"].info["first_prediction"], data.info["end"]
+        rows = []
+        for name, experiment in runs.items():
+            scores = experiment.score(data.frame["label"], label.horizon)
+            metrics = backtest(experiment, start, end).metrics()
+            rows.append({"scheme": name, "ic": scores["ic"], "ic_t": scores["ic_t"], "sharpe": metrics["sharpe"],
+                         "before_costs": metrics["sharpe_before_costs"], "cagr": metrics["cagr"]})
+        side = f"top {args.top} long" + (f", bottom {args.bottom} short" if args.bottom else "")
+        print(f"{model.label}, label {label.name}; backtests from {start} to {end}, {side}, "
+              f"rebalanced every {args.rebalance} sessions")
+        print(pd.DataFrame(rows).to_string(index=False, float_format=lambda v: f"{v:.3f}"))
+        print("\nOnly walk-forward trains strictly on the past. The k-fold schemes score each row with a model that "
+              "saw later data, and shuffled k-fold also trains on rows whose labels overlap the ones it is tested on.")
+        return 0
+
+    try:
+        experiment = walk_forward(model, data, walk, features=computed, stride=args.stride)
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 1
+    scores = experiment.score(data.frame["label"], label.horizon)
+    result = backtest(experiment, experiment.info["first_prediction"])
+    metrics = result.metrics()
+    info = experiment.info
+    print(f"{model.label}\n{info['folds']} folds, retrained every {args.every} sessions; out-of-sample predictions "
+          f"from {info['first_prediction']} to {info['last_prediction']}")
+    print(f"Information coefficient {scores['ic']:+.4f} (Newey-West t {scores['ic_t']:+.2f}), positive in "
+          f"{scores['ic_positive_years']:.0%} of years; top minus bottom quartile {scores['quartile_spread']:+.2%} "
+          f"per {label.horizon} sessions")
+    side = f"top {args.top} long" + (f", bottom {args.bottom} short" if args.bottom else "")
+    print(f"Backtest, {side}, rebalanced every {args.rebalance} sessions, ${args.capital:,.0f}:")
+    for name in ("cagr", "sharpe", "sharpe_before_costs", "max_drawdown", "turnover", "costs_per_year", "beta"):
+        print(f"  {name:24} {_format(name, metrics[name])}")
+    if not experiment.importance.empty:
+        top = experiment.importance.mean().sort_values(ascending=False).head(5)
+        print("Inputs that drove the predictions most: " + ", ".join(top.index))
+    if args.save:
+        print(f"Saved to {experiment.save(args.save)}")
+    if args.no_track:
+        return 0
+    tracker = _tracker(args)
+    numeric = {k: v for k, v in metrics.items() if isinstance(v, (int, float))}
+    params = {"model": model.name, **{f"model.{k}": v for k, v in model.params().items()},
+              "label": label.name, "fingerprint": data.info["fingerprint"], "data_as_of": as_of.isoformat(),
+              "walk_forward": {"every": args.every, "min_train": args.min_train, "window": args.window,
+                               "stride": args.stride},
+              "backtest": {"top": args.top, "bottom": args.bottom, "rebalance": args.rebalance,
+                           "capital": args.capital, "costs": args.costs, "start": info["first_prediction"]},
+              "inputs": info["inputs"]}
+    run_id = tracker.log(model.label, params, {**scores, **numeric},
+                         tables={"predictions": experiment.predictions, "folds": experiment.folds,
+                                 "returns": result.returns.rename("return")})
+    trials = tracker.trial_sharpes()
+    print(f"Deflated Sharpe ratio {deflated_sharpe(result.returns, trials):.3f}, counting all {len(trials)} runs in "
+          f"MLflow experiment '{args.experiment}' (run {run_id[:8]}, store {tracker.uri})")
+    return 0

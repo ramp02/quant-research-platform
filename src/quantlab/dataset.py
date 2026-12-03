@@ -28,7 +28,7 @@ from .features.registry import FeatureSet
 from .labels import LabelSpec, make_labels, uniqueness
 
 META_KEY = b"quantlab"
-LABEL_COLUMNS = ["label", "ret", "entry", "t1", "weight"]
+LABEL_COLUMNS = ["label", "ret", "entry", "t1", "end", "weight"]
 
 
 class LeakError(AssertionError):
@@ -82,14 +82,19 @@ class Dataset:
 
 def build(panel: pd.DataFrame, feature_set: FeatureSet, label: LabelSpec, benchmark: str | None = "SPY",
           universe: list[str] | None = None, start: str | None = None, end: str | None = None,
-          info: dict | None = None) -> Dataset:
+          info: dict | None = None, features: pd.DataFrame | None = None) -> Dataset:
     """Features and labels for every universe symbol, from ``start`` to ``end`` (decision dates).
 
     ``panel`` should hold the full history: features need up to a year of warm-up before ``start``.
+    ``features`` may pass in ``feature_set.compute(panel, ...)`` when it has already been computed.
     """
     if universe is None:
         universe = sorted(s for s in panel["symbol"].unique() if s != benchmark)
-    features = feature_set.compute(panel, benchmark=benchmark, universe=universe)
+    if features is None:
+        features = feature_set.compute(panel, benchmark=benchmark, universe=universe)
+    else:
+        features = features[feature_set.names]
+        features = features[features.index.get_level_values("symbol").isin(universe)]
     labels = make_labels(panel, label, benchmark=benchmark, universe=universe)
     frame = features.join(labels, how="inner")
 
@@ -132,6 +137,8 @@ def check_no_leak(frame: pd.DataFrame) -> None:
         raise LeakError("a label enters on or before its own decision date")
     if not (frame["t1"].to_numpy() > dates.to_numpy()).all():
         raise LeakError("a label is known on or before its own decision date")
+    if "end" in frame and not (frame["end"].to_numpy() >= frame["t1"].to_numpy()).all():
+        raise LeakError("a label's horizon ends before its outcome is known")
 
 
 def _weights(frame: pd.DataFrame) -> np.ndarray:

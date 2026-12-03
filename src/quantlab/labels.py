@@ -18,9 +18,13 @@ Label kinds (all built from open-to-open total returns, so splits and dividends 
                     trailing volatility over the horizon, else the sign at the end of the horizon
                     (Lopez de Prado). The exit is wherever a barrier was hit, so ``t1`` varies.
 
-Every label records ``t1``, the date its outcome is known (its exit). Labels that overlap in time
-share information; :func:`uniqueness` measures how much, for sample weights, and Stage 4's purged
-cross-validation uses ``t1`` to keep training labels from overlapping the test period.
+Every label records ``t1``, the date its outcome is known (its exit), and ``end``, the end of its
+full horizon. They differ only for a triple barrier hit early: its outcome is known at ``t1``, but
+until ``end`` other labels from the same day may still be open. Labels that overlap in time share
+information; :func:`uniqueness` measures how much, for sample weights. Stage 4's purged
+cross-validation uses ``t1`` to keep training labels from overlapping the test period, and its
+walk-forward trains only on labels whose ``end`` has passed, the rule the dataset builder applies
+at the end of the data.
 """
 
 from __future__ import annotations
@@ -144,7 +148,8 @@ def make_labels(panel: pd.DataFrame, spec: LabelSpec, benchmark: str | None = No
     """Labels for every universe symbol, indexed by ``(date, symbol)``.
 
     Columns: ``label`` (what to predict), ``ret`` (the position's realised return), ``entry`` and
-    ``t1`` (entry and exit dates), and ``bar``/``exit_bar`` (bar positions, for sample weights).
+    ``t1`` (entry and exit dates), ``end`` (the end of the full horizon, at or after ``t1``), and
+    ``bar``/``exit_bar`` (bar positions, for sample weights).
     """
     symbols = universe if universe is not None else [s for s in panel["symbol"].unique() if s != benchmark]
     frames = []
@@ -159,11 +164,13 @@ def make_labels(panel: pd.DataFrame, spec: LabelSpec, benchmark: str | None = No
         dates = x.dates.to_numpy("datetime64[ns]")
         entry = np.full(x.n, np.datetime64("NaT", "ns"))
         t1 = np.full(x.n, np.datetime64("NaT", "ns"))
+        end = np.full(x.n, np.datetime64("NaT", "ns"))
         bars = np.arange(x.n)
         entry[has] = dates[np.minimum(bars[has] + 1, x.n - 1)]
         t1[has] = dates[exit_bar[has]]
+        end[has] = dates[bars[has] + 1 + spec.horizon]
         frames.append(pd.DataFrame({
-            "date": dates, "symbol": symbol, "label": label, "ret": ret, "entry": entry, "t1": t1,
+            "date": dates, "symbol": symbol, "label": label, "ret": ret, "entry": entry, "t1": t1, "end": end,
             "bar": bars, "exit_bar": exit_bar,
         }))
     if not frames:

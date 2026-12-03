@@ -4,9 +4,10 @@ A research platform for learning to predict short-term price moves, proving the 
 backtest that cannot see the future, and then trading it live against my own
 [low-latency exchange](https://github.com/ramp02/low-latency-exchange).
 
-> **Status:** Stage 3 of 7 complete: the data layer, features and labels that provably cannot see
-> the future, and an event-driven backtester that charges for everything. Next: models, with
-> walk-forward and purged cross-validation.
+> **Status:** Stage 4 of 7 complete: the data layer, features and labels that provably cannot see
+> the future, an event-driven backtester that charges for everything, and models (ridge, LightGBM,
+> PyTorch networks) validated walk-forward and tracked in MLflow. Next: an exchange recorder and
+> order-book features.
 
 Most trading-strategy projects fail before they start, in the data. Prices are silently adjusted
 and re-adjusted, vendors correct history, splits and dividends are mixed up, and a backtest ends up
@@ -14,7 +15,10 @@ using numbers nobody could have known at the time. So Stage 1 is a data layer bu
 mistakes impossible, not just unlikely. Stage 2 does the same for features and labels: each one is
 causal by construction, and three independent checks prove it on 26 years of real data. Stage 3
 simulates trading them: only at prices the strategy could have got, paying every cost a real
-account pays, and with statistics that say what a Sharpe ratio is worth after many tries.
+account pays, and with statistics that say what a Sharpe ratio is worth after many tries. Stage 4
+trains models on them, and spends most of its effort on the validation: on random walks,
+cross-validation on shuffled rows finds a strong signal where there is none, so every result is
+walk-forward, and tests prove that no prediction uses the future.
 
 ## Stage 1: the data layer
 
@@ -227,10 +231,123 @@ or monthly, long only or long-short.
   Stage 2's survivorship bias again
 - Costs take 0.16 of Sharpe ratio on average from weekly strategies and 0.07 from monthly ones
 
+## Stage 4: models that are only ever scored on the future
+
+With labels 21 days long, the easiest way to fool yourself is the validation, not the model.
+Monday's label and Tuesday's share 20 of their 21 days, so cross-validation on shuffled rows tests
+a model on near-copies of rows it trained on, and on random walks, where nothing can be predicted,
+it reports a strong signal. So this stage builds validation that cannot leak, proves it on data
+with nothing to find, and only then lets models compete, against a baseline that learns nothing.
+
+**Validation that respects time**
+- Folds are blocks of dates, never rows: the 24 stocks on one date share its news
+- Each label knows its window: decided at `t0`, known at `t1` (early, if a barrier is hit) and
+  over at `end`, when its full horizon has passed
+- **Purged k-fold:** training labels whose window overlaps the test block are removed, and an
+  **embargo** also removes those starting in the 21 sessions after it (López de Prado)
+- **Walk-forward**, for every headline number: every 252 sessions, retrain on all the labels whose
+  horizon had ended by then, and predict the next 252. The first prediction comes after five years
+  of history, and every row with complete inputs gets one, including the last weeks whose labels
+  are not known yet, as it would live
+- Within each training window, the target ranks, the sample weights (average uniqueness) and the
+  early-stopping holdout come from that window's labels alone
+
+**Models**
+
+| Model | |
+|---|---|
+| Momentum, no learning | 12-1 month momentum as the prediction: the baseline a model has to beat |
+| Ridge | weighted least squares with an L2 penalty, in closed form |
+| LightGBM | shallow, heavily regularised trees (15 leaves, at least 500 rows a leaf, subsampled); early stopping picks how many |
+| MLP (PyTorch) | two hidden layers (64 and 32), dropout and weight decay |
+| LSTM (PyTorch) | reads each stock's last 20 days of inputs; its last hidden state gives the score |
+| Ensemble | the average rank of the four learned models' predictions |
+
+All of them see the same 29 features, ranked across the stocks each day and scaled to [−1, 1] (as
+in Gu, Kelly and Xiu 2020), and learn the rank of each stock's 21-day market-neutral return. Early
+stopping watches the most recent 20% of a training window, purged, and the whole window is then
+refit. Every run reproduces bit for bit, and goes into **MLflow** with its parameters, the data's
+fingerprint, its metrics, predictions and daily returns. `quantlab model runs` lists them, and
+each new run's deflated Sharpe ratio counts every run so far.
+
+**Proof**
+
+| Check | Result |
+|---|---|
+| A leak on random walks | Nothing in a random walk can be predicted. A LightGBM free to memorise, on 10 random-walk panels: shuffled k-fold finds an IC of **+0.62** on average (every panel between 0.57 and 0.64, t 26 to 42). K-fold by date: +0.045. Purged k-fold: +0.008. Walk-forward: +0.011 (single panels from −0.14 to +0.16: ten stocks can trend or reverse by chance for years) |
+| Truncation audit | Delete all the data after a date: every prediction before it stays the same bit for bit, for ridge, LightGBM, the MLP and the LSTM, with triple-barrier labels and a trading halt across a retrain. It caught a real bug in the first version, which trained on labels already *known* (a barrier hit early) rather than labels whose horizon had *ended*: near a retrain, that selects the big moves |
+| Planted signals | A target of 0.4·x0 + 0.8·x1·x2 plus noise: ridge finds the linear part only, LightGBM and the MLP find the interaction too. A signal lagged 4 days: an LSTM with a 5-day window finds it (IC above 0.6); with a 3-day window, or the MLP, nothing |
+| Mutation check | 8 planted pipeline bugs (no purge, no embargo, training on unfinished labels, folds trained up to the end of their block, the target ranked with future labels, weights from the whole dataset, early stopping on overlapping rows, LSTM windows one day ahead): **all caught**. With Stage 3's, 15 of 15 |
+
+**Results on 26 years of real data:** 24 large caps, 21-day market-neutral returns, predictions
+walk-forward from January 2006, and backtests from the same day: monthly, $1 million, every cost.
+
+First, one model validated four ways, with its brakes on (as used) and off (free to memorise:
+300 trees of 31 leaves, 20 rows a leaf, no early stopping). The backtests hold the 6 top-ranked
+stocks and short the 6 bottom-ranked.
+
+![The same model under four validation schemes](docs/validation.png)
+
+| Validation | IC | t | Sharpe | Free to memorise: IC | t | Sharpe |
+|---|---:|---:|---:|---:|---:|---:|
+| Shuffled k-fold | +0.139 | 13.1 | 1.40 | +0.374 | 45.3 | **3.89** |
+| K-fold by date | +0.031 | 2.8 | 0.61 | +0.034 | 3.3 | 0.22 |
+| Purged k-fold, 21-day embargo | +0.028 | 2.6 | 0.21 | +0.028 | 2.8 | 0.31 |
+| Walk-forward | +0.028 | 2.5 | 0.37 | +0.009 | 0.8 | **−0.16** |
+
+- **Shuffled k-fold turns an overfit model into a Sharpe ratio of 3.9**, and 40% a year. Validated
+  walk-forward, the same model loses money
+- The more freedom a model has, the bigger the lie: shuffling adds 1.0 to the Sharpe ratio of the
+  model as used, and 4.0 to the one free to memorise
+- Even purged k-fold flatters the memoriser (IC 0.028, against 0.009 walk-forward): it scores each
+  year with a model that has also seen the years after it. Only walk-forward is used from here on
+
+Then every model, walk-forward over the same 20 years, against momentum and the baselines:
+
+![Every model against momentum and the baselines](docs/models.png)
+
+| Model | IC | t | Years IC > 0 | Long only: CAGR | Sharpe | Long-short: CAGR | Sharpe | Deflated Sharpe |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Momentum, no learning | +0.014 | 0.9 | 12 of 21 | 17.3% | 0.81 | −0.6% | 0.00 | 0.01 |
+| Ridge | +0.035 | 2.7 | 13 of 21 | 20.8% | 0.85 | 3.1% | 0.37 | 0.30 |
+| LightGBM | +0.026 | 2.3 | 11 of 21 | 20.8% | 0.87 | 3.6% | 0.46 | 0.45 |
+| MLP | +0.029 | 2.5 | 15 of 21 | 20.8% | 0.84 | 4.5% | 0.51 | 0.54 |
+| LSTM | +0.021 | 1.9 | 10 of 21 | 18.9% | 0.84 | 1.5% | 0.21 | 0.10 |
+| Ensemble (average rank) | +0.033 | 2.7 | 13 of 21 | 20.6% | 0.84 | 4.2% | 0.49 | 0.50 |
+| SPY, buy and hold | | | | 10.7% | 0.63 | | | |
+| Equal weight, monthly | | | | 15.8% | 0.85 | | | |
+
+Long only holds the 6 top-ranked stocks; long-short also shorts the 6 bottom-ranked. The deflated
+Sharpe ratio is the long-short book's, among all 12 books tried.
+
+- **Every learned model beats the baseline on IC:** 0.021 to 0.035, against momentum's 0.014,
+  which is not significant on its own here. The simplest, ridge, ranks best: trees and networks
+  find no interaction worth having, and early stopping kept them small (LightGBM between 1 and 139
+  trees a year, the MLP mostly 1 to 4 epochs)
+- **Long only, no model beats equal weight on risk.** The models earn 19% to 21% a year against
+  15.8%, but with a beta of 1.1 to 1.2 and drawdowns of 64% to 68% (equal weight: 48%), and their
+  Sharpe ratios (0.84 to 0.87) match equal weight's 0.85
+- **Long-short, the edge is small and not significant.** Long the top 6 and short the bottom
+  6, the Sharpe ratio after costs is 0.21 to 0.51. The best, the MLP's, has a deflated Sharpe ratio
+  of 0.54 among the 12 books: no better than the best of 12 tries with no skill
+- **It fades:** the ensemble's IC averaged 0.044 from 2006 to 2015, and 0.021 since
+- **What the models learned is mostly survivorship.** Their predictions follow idiosyncratic
+  volatility (rank correlation 0.41 to 0.75), illiquidity (Amihud's measure, 0.30 to 0.43) and a
+  low correlation with the market. Among 24 of today's large caps, the more volatile, less traded
+  names of 2006 are the ones that grew the most since: the bias Stages 2 and 3 found, learned by
+  every model without being told. No model can tell a real effect from a biased universe; data
+  with delisted stocks could
+- t-statistics use Newey-West errors with 20 lags. On random walks they come out about 1.2 times
+  too large (|t| above 2 in 9% of samples instead of 5%), so read t = 2.7 as about 2.3
+
+The study is one script, [`scripts/model_study.py`](scripts/model_study.py), which can also log
+all 14 books to MLflow. `quantlab model train` does the same for one model, and
+`quantlab model runs` lists every run with the Sharpe ratio luck alone would give.
+
 ## Usage
 
 ```bash
-pip install -e ".[dev]"
+pip install -e ".[dev,ml]"              # ml: LightGBM, PyTorch (the CPU build is enough) and MLflow
 
 quantlab fetch                          # 24 large caps + SPY since 2000, from Yahoo Finance
 quantlab fetch AAPL MSFT --start 2015-01-01
@@ -251,6 +368,12 @@ quantlab backtest equal --every 21                          # equal weights, reb
 quantlab backtest rank mom_12_1 --top 6 --save runs/mom     # long the top 6 by a feature, saved
 quantlab backtest rank ret_5 --top 6 --bottom 6 --low --every 5 --delay 1 --capital 1e8
 quantlab backtest sweep --csv sweep.csv                     # 80 variants, each with its deflated Sharpe
+
+quantlab model train ridge                                  # walk-forward, retrained yearly: IC, backtest, MLflow run
+quantlab model train lightgbm --top 6 --bottom 6 --save runs/gbm   # a long-short book; experiment saved
+quantlab model train lstm --stride 5                        # train on every 5th date (the labels overlap anyway)
+quantlab model validate lightgbm                            # the same model under four validation schemes
+quantlab model runs                                         # every run so far, and the Sharpe luck alone would give
 ```
 
 From Python:
@@ -289,6 +412,14 @@ result = Backtest(panel, LowVolatility(), signals=signals, capital=1e7, delay=1,
 result.metrics()                  # Sharpe before and after costs, drawdown, turnover, PSR, alpha, beta
 result.trades, result.orders      # every fill with its costs, every order and how it ended
 sweep(panel, [RankStrategy("mom_12_1", top=n) for n in (3, 6, 9)], signals=signals)   # deflated Sharpe
+
+from quantlab.models import LSTM, LightGBM, PurgedKFold, WalkForward, cross_validate, walk_forward
+
+experiment = walk_forward(LightGBM(), data, WalkForward(every=252, min_train=1260), features=signals)
+experiment.score(data.frame["label"], 10)     # IC, Newey-West t, share of years positive, quartile spread
+experiment.folds, experiment.importance       # one row per retrain; mean |SHAP| of each input
+Backtest(panel, RankStrategy("prediction", top=6), signals=experiment.signals()).run()
+cross_validate(LSTM(lookback=20), data, PurgedKFold(5, embargo=10), features=signals)   # purged k-fold
 ```
 
 ## Architecture
@@ -316,7 +447,19 @@ sweep(panel, [RankStrategy("mom_12_1", top=n) for n in (3, 6, 9)], signals=signa
         |
         +--> labels from the next open: forward, excess, demeaned, triple barrier; t1; uniqueness
         v
- dataset (Parquet + fingerprint) --> IC with Newey-West errors --> models (Stage 4)
+ dataset (Parquet + fingerprint) --> IC with Newey-West errors
+        |
+        v
+ inputs ranked across the stocks each day; target ranks and uniqueness weights within each training window
+        |
+        v
+ walk-forward: every 252 sessions, train on the labels whose whole horizon has ended, predict the next 252
+        |      (purged k-fold with an embargo, and shuffled k-fold: only to measure the leak)
+        +--> momentum | ridge | LightGBM | MLP | LSTM, early-stopped on a purged holdout, refit on the window
+        |
+        +--> MLflow (SQLite): parameters, data fingerprint, metrics, predictions, returns; the ledger of trials
+        v
+ out-of-sample predictions, as signals
         |
         v
  event queue (time, priority, arrival)                 one strategy interface, simulated or live (Stage 6)
@@ -350,10 +493,19 @@ sweep(panel, [RankStrategy("mom_12_1", top=n) for n in (3, 6, 9)], signals=signa
 | **Targets in shares, worked over several sessions** | A large rebalance is a day order capped at 5% of volume, and the engine re-orders the rest after each close, as a desk works an order. Shares, not weights, so a book drifts with prices between decisions. |
 | **Books in as-traded shares** | Like a brokerage account: splits multiply shares, dividends pay cash, split fractions are paid in lieu, and pending orders are rescaled. No adjusted prices, so nothing in the books depends on the future. |
 | **Deflated Sharpe on every sweep** | The best of many backtests is biased upwards even if none works. The sweep reports the probability each one beats the best that luck alone would produce. |
+| **Folds by date, purged and embargoed** | Labels over 21 days overlap, and stocks on the same date share its news, so shuffled rows put near-copies of the test labels in training. Folds are blocks of dates; training labels that overlap a test block are purged, and those starting just after it are embargoed. |
+| **Walk-forward for every headline number** | Even purged k-fold scores 2010 with a model that has seen 2020. Walk-forward retrains every year on what was known then, as a live system would, so its predictions can be backtested. |
+| **Train only on labels whose whole horizon has ended** | A triple-barrier label is known early when a barrier is hit, so near the edge, the known labels are the big moves. Each label carries `t1` (known) and `end` (horizon over); training, purging and early stopping use `end`. The truncation audit caught the first version. |
+| **Inputs ranked across the stocks each day** | The model compares stocks on the same day. Ranks have the same scale in 2003 and 2025, a missing value sits in the middle, and outliers cannot dominate (Gu, Kelly and Xiu 2020). |
+| **Target ranks and weights from each training window** | Ranking the target or computing uniqueness over the whole dataset would use labels that end in the future, so each retrain computes them from its own rows. |
+| **Early stopping on a purged holdout, then a refit** | The most recent 20% of a window decides when to stop, for a fit on rows that end before it; the whole window is then refit with that many trees or epochs. |
+| **Fixed-shape prediction batches** | Matrix kernels round differently by shape, so a network's score for a row depended on which rows were scored with it. One batch shape makes every prediction reproducible bit for bit. |
+| **Small networks, on the CPU** | A few thousand weights suit a signal this weak and train in seconds; with a fixed seed a CPU run reproduces exactly, and CI trains every model. |
+| **MLflow as the ledger of trials** | Every run is recorded with its parameters, data fingerprint, metrics and returns, in a SQLite store. The deflated Sharpe counts them all, so the best of many tries is judged as one of many. |
 
 ## Testing
 
-**130 tests** (plus a live Yahoo test, run with `pytest -m network`), run on every push by GitHub Actions:
+**148 tests** (plus a live Yahoo test, run with `pytest -m network`), run on every push by GitHub Actions:
 
 - **Adjustment:** hand-worked splits, dividends, same-day split and dividend, non-trading ex-dates,
   and a **property-based test** (Hypothesis, 200 random price paths with random splits and
@@ -387,6 +539,12 @@ sweep(panel, [RankStrategy("mom_12_1", top=n) for n in (3, 6, 9)], signals=signa
   an order waits; latency; risk limits; the cash of a ten-year run explained to the cent; signals
   that know the future to different degrees (only what comes after the fill may pay); PSR
   calibration and the expected maximum Sharpe against simulation; determinism and save/load; the CLI
+- **Models:** no purged or walk-forward training label overlaps its test block, with or without an
+  embargo or a rolling window; on random walks, shuffled k-fold finds a strong signal and the honest
+  schemes find none; ranks and uniqueness weights by hand; ridge against weighted least squares; a
+  planted nonlinear signal that only LightGBM and the MLP find, and a lagged one that only an LSTM
+  with a long enough window finds; the truncation audit for all four learned models, bit for bit,
+  with triple-barrier labels and a halt across a retrain; save and load, MLflow tracking, the CLI
 
 ## Roadmap
 
@@ -395,7 +553,7 @@ sweep(panel, [RankStrategy("mom_12_1", top=n) for n in (3, 6, 9)], signals=signa
 | 1 | Data layer: point-in-time Parquet store, DuckDB SQL, adjustment, quality checks | ✅ |
 | 2 | Feature pipeline and labelling, with tests that no feature sees the future | ✅ |
 | 3 | Event-driven backtester: fees, slippage, latency; Sharpe, drawdown, deflated Sharpe | ✅ |
-| 4 | Models (baseline, LightGBM, PyTorch) with walk-forward and purged cross-validation, MLflow | |
+| 4 | Models (baseline, LightGBM, PyTorch) with walk-forward and purged cross-validation, MLflow | ✅ |
 | 5 | Exchange recorder and order-book features (microprice, imbalance) | |
 | 6 | Live trading client against the exchange, risk controls, dashboard | |
 | 7 | Results write-up and demo | |
