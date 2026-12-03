@@ -11,6 +11,11 @@
     quantlab features build --label triple_barrier       save a training dataset
     quantlab features audit                              prove no feature uses future data
 
+    quantlab backtest hold SPY                           buy and hold, with every cost
+    quantlab backtest equal --every 21                   equal weights, rebalanced monthly
+    quantlab backtest rank mom_12_1 --top 6              long the top names by a feature
+    quantlab backtest sweep                              80 variants, each with its deflated Sharpe
+
 ``--data DIR`` (or the ``QUANTLAB_DATA`` environment variable) picks the store; the default is
 ``./data``. ``--source synthetic`` uses generated data, no network needed.
 """
@@ -26,6 +31,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import dataset, evaluate
+from .backtest import Backtest, BuyAndHold, CostModel, DataFeed, EqualWeight, RankStrategy, sweep
 from .data import quality
 from .data.catalog import Catalog
 from .data.loader import Loader
@@ -41,6 +47,11 @@ DEFAULT_UNIVERSE = [
     "SPY", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "NVDA", "JPM", "BAC", "XOM", "CVX", "JNJ", "PFE",
     "PG", "KO", "WMT", "HD", "DIS", "INTC", "CSCO", "ORCL", "IBM", "CAT", "BA", "MMM",
 ]
+
+
+#: Features the backtest sweep ranks on by default: momentum, reversal, trend and risk.
+SWEEP_SIGNALS = ["ret_5", "ret_21", "ret_63", "mom_12_1", "dist_high_252", "ma_cross_50_200", "zscore_20",
+                 "vol_63", "beta_63", "idio_vol_63"]
 
 
 def _source(name: str):
@@ -97,6 +108,36 @@ def main(argv: list[str] | None = None) -> int:
         else:
             q.add_argument("--out", default=None, help="default: DATA/datasets/LABEL-FINGERPRINT.parquet")
 
+    p = sub.add_parser("backtest", help="simulate a strategy with realistic costs, or sweep many")
+    bsub = p.add_subparsers(dest="strategy", required=True)
+    hold = bsub.add_parser("hold", help="buy and hold (default: the benchmark)")
+    hold.add_argument("symbols", nargs="*")
+    equal = bsub.add_parser("equal", help="equal weights in every stock, rebalanced every N sessions")
+    equal.add_argument("--every", type=int, default=21)
+    rank = bsub.add_parser("rank", help="long the top names by a feature (and short the bottom ones)")
+    rank.add_argument("signal", help="a feature name (see 'quantlab features list')")
+    rank.add_argument("--top", type=int, default=6)
+    rank.add_argument("--bottom", type=int, default=0, help="names to short (0: long only)")
+    rank.add_argument("--every", type=int, default=21, help="sessions between rebalances")
+    rank.add_argument("--low", action="store_true", help="buy the lowest values instead (reversal, low risk)")
+    grid = bsub.add_parser("sweep", help="rank strategies over many settings, with deflated Sharpe ratios")
+    grid.add_argument("--signals", default=",".join(SWEEP_SIGNALS), help="comma-separated features")
+    grid.add_argument("--every", default="5,21", help="comma-separated rebalance periods")
+    grid.add_argument("--top", type=int, default=6, help="names per side")
+    grid.add_argument("--csv", default=None, help="also write the full table here")
+    for q in (hold, equal, rank, grid):
+        q.add_argument("--capital", type=float, default=1_000_000)
+        q.add_argument("--costs", choices=["default", "free"], default="default")
+        q.add_argument("--delay", type=int, default=0, help="extra sessions between decision and fill")
+        q.add_argument("--participation", type=float, default=0.05,
+                       help="largest fill as a fraction of average daily dollar volume (0: no cap)")
+        q.add_argument("--start", default=None, help="first session")
+        q.add_argument("--end", default=None, help="last session")
+        q.add_argument("--benchmark", default="SPY")
+        q.add_argument("--as-of", default=None, help="use the data as it was known at this UTC time")
+        if q is not grid:
+            q.add_argument("--save", default=None, help="write the result to this directory")
+
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(message)s")
     pd.set_option("display.width", 200)
@@ -133,7 +174,16 @@ def main(argv: list[str] | None = None) -> int:
             print(cat.sql(args.query).to_string(index=False))
         elif args.command == "features":
             return _features(args, cat)
+        elif args.command == "backtest":
+            return _backtest(args, cat)
     return 0
+
+
+def _panel(cat: Catalog, as_of: str | None) -> tuple[pd.DataFrame, pd.Timestamp]:
+    # the store is append-only, so the data as of this moment can always be rebuilt exactly
+    when = pd.Timestamp(as_of) if as_of else pd.Timestamp.now(tz="UTC")
+    when = when.tz_localize("UTC") if when.tz is None else when
+    return load_panel(cat, as_of=when), when
 
 
 def _features(args: argparse.Namespace, cat: Catalog) -> int:
@@ -145,10 +195,7 @@ def _features(args: argparse.Namespace, cat: Catalog) -> int:
         return 0
 
     benchmark = None if args.benchmark.lower() == "none" else args.benchmark
-    # the store is append-only, so the data as of this moment can always be rebuilt exactly
-    as_of = pd.Timestamp(args.as_of) if args.as_of else pd.Timestamp.now(tz="UTC")
-    as_of = as_of.tz_localize("UTC") if as_of.tz is None else as_of
-    panel = load_panel(cat, as_of=as_of)
+    panel, as_of = _panel(cat, args.as_of)
     if panel.empty:
         print(f"No data as of {as_of}: run 'quantlab fetch' first.", file=sys.stderr)
         return 1
@@ -192,6 +239,84 @@ def _features(args: argparse.Namespace, cat: Catalog) -> int:
     else:
         out = Path(args.out) if args.out else Path(args.data) / "datasets" / f"{label.name}-{built.info['fingerprint']}.parquet"
         print(f"Saved to {built.save(out)}")
+    return 0
+
+
+_PERCENT = {"total_return", "cagr", "volatility", "max_drawdown", "costs_per_year", "alpha", "positive_days"}
+
+
+def _format(name: str, value) -> str:
+    if isinstance(value, float):
+        return f"{value:.2%}" if name in _PERCENT else f"{value:.3f}"
+    return str(value)
+
+
+def _backtest(args: argparse.Namespace, cat: Catalog) -> int:
+    panel, as_of = _panel(cat, args.as_of)
+    if panel.empty:
+        print(f"No data as of {as_of}: run 'quantlab fetch' first.", file=sys.stderr)
+        return 1
+    symbols = set(panel["symbol"])
+    benchmark = None if args.benchmark.lower() == "none" else args.benchmark
+    if benchmark is not None and benchmark not in symbols:
+        print(f"Benchmark {benchmark} is not in the store: fetch it, or pass --benchmark none.", file=sys.stderr)
+        return 1
+    exclude = (benchmark,) if benchmark else ()
+    settings = dict(costs=CostModel() if args.costs == "default" else CostModel.free(), capital=args.capital,
+                    delay=args.delay, participation=args.participation or None, start=args.start,
+                    end=args.end, benchmark=benchmark)
+    signals = None
+    if args.strategy in ("rank", "sweep"):
+        wanted = [args.signal] if args.strategy == "rank" else [s.strip() for s in args.signals.split(",") if s.strip()]
+        features = default_features()
+        if benchmark is None:
+            features = features.subset([f.name for f in features.features if not f.needs_market]
+                                       + [c.name for c in features.cross_sectional])
+        unknown = [w for w in wanted if w not in features.names]
+        if unknown:
+            print(f"Unknown feature {', '.join(unknown)} (market features need a benchmark): "
+                  "see 'quantlab features list'.", file=sys.stderr)
+            return 1
+        signals = features.compute(panel, benchmark=benchmark)[wanted]
+
+    if args.strategy == "sweep":
+        everys = [int(e) for e in args.every.split(",")]
+        strategies = [RankStrategy(signal, top=args.top, bottom=bottom, every=every, low=low, exclude=exclude)
+                      for signal in wanted for every in everys for low in (False, True)
+                      for bottom in (0, args.top)]
+        table = sweep(DataFeed(panel), strategies, signals=signals, **settings)
+        if args.csv:
+            table.to_csv(args.csv)
+        ranked = table.sort_values("sharpe", ascending=False)
+        columns = ["sharpe", "sharpe_before_costs", "cagr", "max_drawdown", "turnover", "probabilistic_sharpe",
+                   "deflated_sharpe"]
+        print(ranked[columns].head(15).to_string(float_format=lambda v: f"{v:.3f}"))
+        best = ranked.iloc[0]
+        print(f"\n{len(table)} strategies tried. The best Sharpe ratio, {best['sharpe']:.2f}, has a "
+              f"probabilistic Sharpe of {best['probabilistic_sharpe']:.3f}, but a deflated Sharpe of "
+              f"{best['deflated_sharpe']:.3f} once all {len(table)} trials are counted (0.95 is the usual bar).")
+        return 0
+
+    if args.strategy == "hold":
+        strategy = BuyAndHold(args.symbols or [benchmark or "SPY"])
+        missing = [s for s in strategy.symbols if s not in symbols]
+        if missing:
+            print(f"{', '.join(missing)} not in the store.", file=sys.stderr)
+            return 1
+    elif args.strategy == "equal":
+        strategy = EqualWeight(every=args.every, exclude=exclude)
+    else:
+        strategy = RankStrategy(args.signal, top=args.top, bottom=args.bottom, every=args.every, low=args.low,
+                                exclude=exclude)
+    result = Backtest(panel, strategy, signals=signals, **settings).run()
+    metrics = result.metrics()
+    print(f"{strategy.name}: {metrics['start']} to {metrics['end']}, ${args.capital:,.0f}, "
+          f"{len(result.trades):,} fills")
+    for name, value in metrics.items():
+        if name not in ("start", "end"):
+            print(f"  {name:24} {_format(name, value)}")
+    if args.save:
+        print(f"Saved to {result.save(args.save)}")
     return 0
 
 
