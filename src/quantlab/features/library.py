@@ -186,7 +186,7 @@ def relative_return(x: Inputs, days: int) -> np.ndarray:
 # ------------------------------------------------------------------ calendar
 
 def day_of_week(x: Inputs) -> np.ndarray:
-    return x.dates.dayofweek.to_numpy(float)
+    return x.dates.day_of_week.to_numpy(float)
 
 
 def month(x: Inputs) -> np.ndarray:
