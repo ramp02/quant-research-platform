@@ -103,7 +103,7 @@ class SyntheticSource:
         volume = (rng.lognormal(mean=13.5, sigma=0.4, size=n)).astype(np.int64)
 
         bars = pd.DataFrame({
-            "date": dates,
+            "date": dates.as_unit("ns"),  # same resolution on pandas 2 and 3
             "open": opens.round(4), "high": high.round(4), "low": low.round(4), "close": close.round(4),
             "volume": volume,
         })
