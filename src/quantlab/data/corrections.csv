@@ -1,0 +1,6 @@
+# Reviewed fixes for errors in vendor corporate-action data. Applied on top of the stored data by
+# the catalog's actions views; the stored vendor data itself is never edited.
+# A row with an empty value removes that action; a row with a value adds or replaces it.
+# Each fix was found by the data-quality report (quantlab quality) and checked against a second source.
+symbol,date,kind,value,reason
+KO,2001-09-12,dividend,,"Phantom duplicate: Yahoo lists 0.18 (split-adjusted) on 12 Sep 2001, when US markets were closed after 9/11, as well as the real 0.09 on 17 Sep. Yahoo's own Adj Close ignores it."
