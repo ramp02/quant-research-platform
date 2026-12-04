@@ -1,0 +1,7 @@
+check,symbol,count,example
+one side of the book empty,0,22,frame 870
+one side of the book empty,1,34,frame 304
+one side of the book empty,2,34,frame 6883
+trades missing (id gaps),0,4707,"after id 2051, 32 missing"
+trades missing (id gaps),1,6222,"after id 2643, 30 missing"
+trades missing (id gaps),2,5274,"after id 1695, 1 missing"

@@ -25,7 +25,14 @@ from ..dataset import Dataset
 from ..evaluate import daily_ic, newey_west_t
 from .base import Model
 from .cv import WalkForward, label_times
-from .preprocess import TrainingSet, cross_sectional_ranks, default_inputs, window_weights
+from .preprocess import TrainingSet, cross_sectional_ranks, default_inputs, window_weights, zscores
+
+#: How inputs and target are put on one scale. ``ranks``: across the symbols on each date (Stage 4's
+#: daily stock panel). ``zscore``: each input standardised with the training rows' own mean and
+#: standard deviation, refitted in every fold (order books, where ranks across a handful of symbols
+#: mean little and the question is each symbol's own next move).
+SCALES = ("ranks", "zscore")
+TARGET_CLIP = 5.0
 
 
 def _ns(values) -> np.ndarray:
@@ -41,9 +48,13 @@ def _ns_index(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 class _Inputs:
-    """The ranked inputs of every row, and where each labelled row of the dataset sits among them."""
+    """The inputs of every row, and where each labelled row of the dataset sits among them."""
 
-    def __init__(self, data: Dataset, features: pd.DataFrame | None, inputs: list[str] | None):
+    def __init__(self, data: Dataset, features: pd.DataFrame | None, inputs: list[str] | None,
+                 scale: str = "ranks"):
+        if scale not in SCALES:
+            raise ValueError(f"unknown scale {scale!r}: choose from {', '.join(SCALES)}")
+        self.scale = scale
         raw = _ns_index(data.X if features is None else features)
         self.names = default_inputs(data.features) if inputs is None else [str(c) for c in inputs]
         missing = [c for c in self.names if c not in raw.columns]
@@ -52,11 +63,13 @@ class _Inputs:
         if not self.names:
             raise ValueError("no model inputs")
         raw = raw[self.names].sort_index()
-        self.context = cross_sectional_ranks(raw)
+        self.raw = raw.astype(float)
+        # ranks need no fitting, so they are computed once; z-scores are fitted in every fold
+        self.ranks = cross_sectional_ranks(raw) if scale == "ranks" else None
         self.complete = raw.notna().all(axis=1).to_numpy()
-        self.dates = _ns(self.context.index.get_level_values("date"))
+        self.dates = _ns(raw.index.get_level_values("date"))
         self.frame = _ns_index(data.frame)
-        self.rows = self.context.index.get_indexer(self.frame.index)
+        self.rows = raw.index.get_indexer(self.frame.index)
         if (self.rows < 0).any():
             raise ValueError("the features frame lacks some of the dataset's rows")
         self.t0, self.t1 = label_times(self.frame["t1"])
@@ -66,14 +79,24 @@ class _Inputs:
         # every session a label can start or end on, for counting overlaps
         self.calendar = np.unique(np.concatenate([self.dates, self.entry, self.t1, self.end]))
 
-    def training_set(self, rows: np.ndarray, weights: bool) -> TrainingSet:
+    def fold(self, rows: np.ndarray, weights: bool) -> tuple[TrainingSet, pd.DataFrame]:
+        """The training set made of these labelled rows, and every row's inputs on the same scale
+        (what the fold's model predicts from). Anything fitted is fitted on these rows alone."""
         frame = self.frame.iloc[rows]
-        target = cross_sectional_ranks(frame[["label"]])["label"].to_numpy()   # ranked among these rows only
+        if self.scale == "ranks":
+            context = self.ranks
+            target = cross_sectional_ranks(frame[["label"]])["label"].to_numpy()   # ranked among these rows only
+        else:
+            context = zscores(self.raw, self.raw.iloc[self.rows[rows]])
+            label = frame["label"].to_numpy(dtype=float)
+            spread = label.std()
+            target = (np.clip((label - label.mean()) / spread, -TARGET_CLIP, TARGET_CLIP) if spread > 0
+                      else np.zeros(len(label)))
         if weights:
             w = window_weights(self.entry[rows], self.t1[rows], self.symbols[rows], self.calendar)
         else:
             w = np.ones(len(rows))
-        return TrainingSet(self.context.iloc[self.rows[rows]], target, w, self.end[rows], self.context)
+        return TrainingSet(context.iloc[self.rows[rows]], target, w, self.end[rows], context), context
 
 
 @dataclass
@@ -129,18 +152,19 @@ class Experiment:
 
 def walk_forward(model: Model, data: Dataset, splitter: WalkForward | None = None, *,
                  features: pd.DataFrame | None = None, inputs: list[str] | None = None, stride: int = 1,
-                 weights: bool = True) -> Experiment:
+                 weights: bool = True, scale: str = "ranks") -> Experiment:
     """Retrain ``model`` on each block's known labels and predict the block.
 
     ``features`` is the full feature frame (``FeatureSet.compute``): every row with all inputs is
     predicted, including the last days that have no label yet. Without it, only the dataset's
     labelled rows are predicted. ``stride`` trains on every ``stride``-th date only: overlapping
     labels make neighbouring dates near-duplicates, so little is lost and fits are faster.
+    ``scale`` says how inputs and target are scaled (see :data:`SCALES`).
     """
     splitter = splitter or WalkForward()
     if stride < 1:
         raise ValueError("stride must be at least 1")
-    x = _Inputs(data, features, inputs)
+    x = _Inputs(data, features, inputs, scale)
     predictable = np.flatnonzero(x.complete)
     on_stride = np.searchsorted(x.calendar, x.t0) % stride == 0
     folds, parts, importance = [], [], {}
@@ -151,11 +175,12 @@ def walk_forward(model: Model, data: Dataset, splitter: WalkForward | None = Non
         if not train.any() or not len(test):
             continue
         started = time.perf_counter()
-        fitted = model.clone().fit(x.training_set(np.flatnonzero(train), weights))
-        X_test = x.context.iloc[test]
-        parts.append(pd.Series(fitted.predict(X_test, x.context), index=X_test.index))
+        training, context = x.fold(np.flatnonzero(train), weights)
+        fitted = model.clone().fit(training)
+        X_test = context.iloc[test]
+        parts.append(pd.Series(fitted.predict(X_test, context), index=X_test.index))
         seconds = time.perf_counter() - started
-        explained = fitted.importance(X_test, x.context)
+        explained = fitted.importance(X_test, context)
         if explained is not None:
             importance[k] = explained
         folds.append({
@@ -166,22 +191,23 @@ def walk_forward(model: Model, data: Dataset, splitter: WalkForward | None = Non
         })
     if not parts:
         raise ValueError("no fold had both training rows and rows to predict: is the history long enough?")
-    info = _info(model, data, x, splitter) | {"stride": stride, "weights": weights}
+    info = _info(model, data, x, splitter) | {"stride": stride, "weights": weights, "scale": scale}
     return _experiment(parts, folds, importance, info)
 
 
 def cross_validate(model: Model, data: Dataset, splitter, *, features: pd.DataFrame | None = None,
-                   inputs: list[str] | None = None, weights: bool = True) -> Experiment:
+                   inputs: list[str] | None = None, weights: bool = True, scale: str = "ranks") -> Experiment:
     """Every labelled row scored by a model that did not train on it, with any splitter
     (:class:`PurgedKFold`, :class:`ShuffledKFold`)."""
-    x = _Inputs(data, features, inputs)
+    x = _Inputs(data, features, inputs, scale)
     folds, parts, importance = [], [], {}
     for k, (train, test) in enumerate(splitter.split(x.frame["t1"])):
         started = time.perf_counter()
-        fitted = model.clone().fit(x.training_set(train, weights))
-        X_test = x.context.iloc[x.rows[test]]
-        parts.append(pd.Series(fitted.predict(X_test, x.context), index=X_test.index))
-        explained = fitted.importance(X_test, x.context)
+        training, context = x.fold(train, weights)
+        fitted = model.clone().fit(training)
+        X_test = context.iloc[x.rows[test]]
+        parts.append(pd.Series(fitted.predict(X_test, context), index=X_test.index))
+        explained = fitted.importance(X_test, context)
         if explained is not None:
             importance[k] = explained
         folds.append({
@@ -189,7 +215,7 @@ def cross_validate(model: Model, data: Dataset, splitter, *, features: pd.DataFr
             "dropped": int(len(x.t0) - len(train) - len(test)), "predicted": int(len(test)),
             "seconds": round(time.perf_counter() - started, 3), **fitted.describe(),
         })
-    return _experiment(parts, folds, importance, _info(model, data, x, splitter))
+    return _experiment(parts, folds, importance, _info(model, data, x, splitter) | {"scale": scale})
 
 
 def _info(model: Model, data: Dataset, x: _Inputs, splitter) -> dict:
@@ -209,7 +235,12 @@ def _experiment(parts: list[pd.Series], folds: list[dict], importance: dict, inf
         if column in table:
             table[column] = pd.to_datetime(table[column])
     weights = pd.DataFrame(importance).T if importance else pd.DataFrame()
-    info = info | {"first_prediction": str(predictions.index.get_level_values("date").min().date()),
-                   "last_prediction": str(predictions.index.get_level_values("date").max().date()),
+    dates = pd.DatetimeIndex(predictions.index.get_level_values("date"))
+    daily = bool((dates == dates.normalize()).all())        # daily bars: dates; order books: times
+
+    def when(value) -> str:
+        return str(value.date()) if daily else value.isoformat()
+
+    info = info | {"first_prediction": when(dates.min()), "last_prediction": when(dates.max()),
                    "predictions": int(len(predictions)), "folds": int(len(table))}
     return Experiment(predictions, table, weights, info)

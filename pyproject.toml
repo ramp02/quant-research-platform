@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "quantlab"
 version = "0.1.0"
-description = "ML trading research platform: point-in-time data store, leak-free features, event-driven backtester, walk-forward models"
+description = "ML trading research platform: point-in-time data store, leak-free features, event-driven backtester, walk-forward models, order-book recorder"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -14,6 +14,7 @@ dependencies = [
     "pyarrow>=15",
     "duckdb>=1.1",
     "yfinance>=0.2.50",
+    "websockets>=15",
 ]
 
 [project.optional-dependencies]

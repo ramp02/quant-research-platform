@@ -4,10 +4,10 @@ A research platform for learning to predict short-term price moves, proving the 
 backtest that cannot see the future, and then trading it live against my own
 [low-latency exchange](https://github.com/ramp02/low-latency-exchange).
 
-> **Status:** Stage 4 of 7 complete: the data layer, features and labels that provably cannot see
-> the future, an event-driven backtester that charges for everything, and models (ridge, LightGBM,
-> PyTorch networks) validated walk-forward and tracked in MLflow. Next: an exchange recorder and
-> order-book features.
+> **Status:** Stage 5 of 7 complete: the data layer, features and labels that provably cannot see
+> the future, an event-driven backtester that charges for everything, models (ridge, LightGBM,
+> PyTorch networks) validated walk-forward and tracked in MLflow, and order-book features from an
+> hour recorded off my own exchange. Next: a live trading client against the exchange.
 
 Most trading-strategy projects fail before they start, in the data. Prices are silently adjusted
 and re-adjusted, vendors correct history, splits and dividends are mixed up, and a backtest ends up
@@ -18,7 +18,9 @@ simulates trading them: only at prices the strategy could have got, paying every
 account pays, and with statistics that say what a Sharpe ratio is worth after many tries. Stage 4
 trains models on them, and spends most of its effort on the validation: on random walks,
 cross-validation on shuffled rows finds a strong signal where there is none, so every result is
-walk-forward, and tests prove that no prediction uses the future.
+walk-forward, and tests prove that no prediction uses the future. Stage 5 records my own
+exchange's order books and asks what they predict over the next few seconds, measured so that
+not even the evaluation can see the future.
 
 ## Stage 1: the data layer
 
@@ -344,6 +346,178 @@ The study is one script, [`scripts/model_study.py`](scripts/model_study.py), whi
 all 14 books to MLflow. `quantlab model train` does the same for one model, and
 `quantlab model runs` lists every run with the Sharpe ratio luck alone would give.
 
+## Stage 5: order books recorded from my exchange
+
+My [exchange](https://github.com/ramp02/low-latency-exchange) publishes its order books over a
+WebSocket: every 50 ms, the top 10 levels of each book that changed and the trades since the last
+frame (up to 50 a symbol, it turned out). This stage records that feed, checks it, turns it into
+features that a live trader computes with the same code, and asks what they predict over the next
+1 to 30 seconds, with Stage 4's walk-forward discipline. The data is an hour recorded while the
+exchange's 12 trading bots (market makers, momentum and mean-reversion traders, fundamental
+traders with a hidden fair value, and noise traders) traded three symbols.
+
+**Recording**
+- Every frame exactly as it arrived, stamped with its arrival time in nanoseconds: a strategy can
+  only act on data once it has arrived, so the feed's batching and the network are in the data
+- Each second of frames is a gzip member of its own, with its own CRC-32, decompressed and
+  compared with its input before it is written (below: why). Files rotate every 10 minutes, are
+  written as `.part`, and are synced to disk and renamed when complete; a crash costs at most the
+  last second
+- A dropped connection is retried with backoff and every gap is logged. The exchange sends a full
+  snapshot to each new connection, including its last 50 trades; trade ids are sequential, so
+  resent trades are kept once
+- Parsing is a cache: books and trades go to Parquet, and deleting them just means re-parsing the
+  raw frames, which are never modified. A damaged second or an unreadable frame is skipped,
+  counted, and starts a new *segment*, just like a reconnection
+- Quality checks: crossed or locked books, levels out of order or empty, one-sided books, trade id
+  gaps, stalls, clocks that disagree, receive times that go backwards, unreadable stretches; and
+  the latency from a trade at the exchange to its arrival
+
+**Features**, every 100 ms per symbol, from one engine that takes one event at a time: research
+replays a recording through it, and Stage 6 will feed it live.
+
+| Group | Features |
+|---|---|
+| The book now | spread (ticks and bps), imbalance at the best quotes and over 3 and 10 levels, microprice against the mid, depth over 5 levels and its bid/ask ratio, gap to the second level on each side |
+| Order flow | order flow imbalance over 1 and 5 s (Cont, Kukanov and Stoikov 2014), trade imbalance over 1, 5 and 30 s, trade rate and volume, last trade and VWAP against the mid |
+| The mid's path | returns over 1, 5 and 30 s, realised volatility, distance from its 30 s mean, time since the last trade and since the last move |
+
+- Window sums are kept in integers (shares, ticks, half-ticks squared), so a running sum is exact
+  however long the engine runs
+- Nothing is produced for 30 s after the start of each segment, while the longest window fills
+- Labels: the mid's change 1, 5 and 30 s later, in bps, never across the end of a segment
+
+**Measuring without leaking.** The obvious time-series IC correlates feature and label within each
+minute. That centres the feature on the minute's mean, which is built from the minute's later rows
+too: on a pure random walk, the mid's distance from its 30 s mean scored t = −7.3. So features are
+scaled with their symbol's earlier rows only, labels are not centred at all (a market without drift
+has no expected change), and the IC is the uncentred correlation over every row, with Newey-West
+errors over its minute-by-minute contributions. Models are walk-forward: retrained every 5 minutes
+on the labels known by then, after 15 minutes of history, with inputs and target scaled by each
+training window's own statistics.
+
+**What went wrong the first time.** My first hour-long recording lost 17.5 of its 60 minutes. In
+two of its six files, gzip stopped with an invalid block partway through, after decoding hundreds
+of lines of garbage. Each file was one compressed stream, flushed every second, and every part of
+such a stream refers back to the 32 KB before it, so nothing after the damage could be read. The
+cause was not in the recorder: both files held the same 512 random-looking bytes, repeated over
+whole 4 KB pages, and so did 155 other files on that disk, among them a git object written hours
+earlier and an installed library's source files. The storage under the file system was silently
+overwriting pages of finished files (a read that bypasses the cache returns the same bytes). A
+recorder cannot fix a disk, but it can make damage cost little and never pass unnoticed:
+- each second is its own gzip member (any gzip reader still reads the file as one stream), so
+  damage costs that second, and the reader finds the next member and carries on; the price is
+  11% more bytes, since each member starts with an empty dictionary
+- each member is decompressed and compared with its input before it is written, which catches a
+  compressor or memory fault; one that fails is compressed again at another level, and at last
+  stored uncompressed, so a compressor bug cannot strike twice
+- the reader checks every member's CRC-32 and length, which catches damage after writing (last
+  time, zlib only noticed hundreds of lines after the damage)
+- whatever is skipped is counted in the quality report and ends the segment, so the features warm
+  up again and no label spans the hole
+
+**Proof**
+
+| Check | Result |
+|---|---|
+| Truncation audit | The recorded hour, replayed cut short at four points: of every row before each cut (20,688 to 85,452 rows, 26 features each), **none changed**, bit for bit. A planted centred 1-second return is caught |
+| A second implementation | An independent vectorised version of all 26 features (merge-asof style searches and cumulative sums) agrees with the streaming engine to 1e-9 on a zero-intelligence market |
+| Leaks on noise | On a market whose mid is a random walk, no feature and no model scores (below); a planted look-ahead does |
+| A damaged recording | A flipped byte and a bad CRC-32 each cost exactly their second, start a new segment and are counted; a compressor that corrupts its output, once or at every level, is caught before anything is written |
+| Mutation check | 6 planted bugs (a row that sees a frame 50 ms after it, order flow at the ask counted the wrong way, z-scores fitted on the rows being predicted, resent trades counted twice, features that run on across lost frames, a gzip member written unchecked): **all caught**. With Stages 3 and 4's, 21 of 21 |
+
+**Results on an hour recorded from the exchange:** 12 bots trading three symbols, features every
+100 ms, labels 1, 5 and 30 s ahead.
+
+| Recording | |
+|---|---|
+| Length | 60 minutes, one connection, no gaps |
+| Frames | 60,049, with 173,711 book updates and 654,154 trades |
+| Size | 115.9 MB over the wire; 15.7 MB on disk in 3,471 gzip members, none failed a check and none damaged |
+| Speed | parsed in 9.3 s; replayed through the feature engine in 8.7 s, over 400 times faster than real time, into 107,051 rows |
+| Latency, exchange to recorder | median 29 ms, 99th percentile 64 ms, worst 1.0 s: mostly the feed's 50 ms batching |
+| The market | average spreads of 12.0 to 13.7 bps; the mid moved in 65% to 72% of 100 ms steps |
+
+The quality report found three things, one of them a flaw in my exchange:
+
+| Found | What it was |
+|---|---|
+| **16,203 trades missing** (2.4%), in 801 gaps of 1 to 122 | Every gap ends in a frame carrying exactly 50 trades of that symbol. Between its 50 ms frames, the exchange's feed keeps at most 50 unsent trades a symbol and drops the oldest, so that a slow reader can never slow down matching. In a burst the tape is incomplete, and the trade-flow features undercount the busiest moments (live exactly as in research). The fix belongs in the exchange: sequence numbers on the feed, and a way to ask for what was missed |
+| 90 book updates with one side empty | Moments when one side of a book was taken out completely. There is no mid then, so no feature row |
+| 3 trades received twice | In the snapshot and again in the first update after it; kept once |
+
+![What the order book and the trades say about the next move](docs/lob_signal.png)
+
+- **The trades say more than the book.** One second ahead, the strongest feature is the last
+  trade's price against the mid (IC 0.26, t 44): a trade at the ask is followed by a rise. Then
+  come the trade imbalance over 1 to 30 s (0.19 to 0.28), the imbalance over 10 levels (0.10) and
+  at the best quotes (0.07). 15 of the 26 features have |t| above 3
+- **The book's information is used up within a second.** The imbalance at the best quotes sorts
+  the next second's move almost perfectly in order, from −0.81 bps in its lowest tenth to
+  +0.82 bps in its highest (left); five seconds ahead, the tenths are out of order. The microprice
+  gets the direction right and the size wrong: regressing the mid's change on the microprice's
+  offset from the mid gives a slope of 0.17 one second ahead and 0.09 at five, where 1 would make
+  it the expected future mid
+- **Seconds of momentum, then reversal.** Five seconds ahead, the trade imbalance over 5 and 30 s
+  (0.32 to 0.37) and the last 1 to 5 s of returns (0.21 to 0.25) still predict more of the same.
+  Thirty seconds ahead, the mid's distance from its 30-second mean (−0.26) and its 30-second return
+  (−0.24) predict a partial reversal, while the last 1 to 5 s of trades still point onward (0.15 to
+  0.21). That fits the bots: momentum traders chase trades for a few seconds, then fundamental
+  traders, who know a hidden fair value, and mean-reversion traders pull the price back
+
+![Walk-forward models, and their predictions against the spread](docs/lob_models.png)
+
+| Model | 1 s ahead: IC | t | Hit rate | 5 s ahead: IC | t | Hit rate |
+|---|---:|---:|---:|---:|---:|---:|
+| Imbalance at the best quotes, no learning | +0.064 | 16.5 | 52.9% | +0.014 | 2.9 | 50.6% |
+| Microprice, no learning | +0.061 | 14.6 | 52.9% | +0.010 | 2.1 | 50.6% |
+| Ridge | +0.395 | 19.6 | 63.3% | +0.413 | 12.5 | 62.7% |
+| LightGBM | +0.481 | 22.3 | 66.8% | +0.478 | 15.3 | 64.3% |
+| MLP | +0.482 | 21.2 | 66.4% | +0.487 | 13.4 | 64.4% |
+
+Walk-forward over the last 45 minutes: each model retrained every 5 minutes on the labels final by
+then. The hit rate is the share of the mid's moves called in the right direction.
+
+- **Learning adds a lot here.** The models score 0.40 to 0.49 and are positive in every one of the
+  45 minutes, against 0.01 to 0.06 for the book's imbalance alone and at best 0.28 (1 s) and
+  0.37 (5 s) for any single feature. LightGBM and the MLP beat ridge by 0.07 to 0.09: unlike
+  Stage 4's daily data, there are interactions worth learning, and LightGBM kept 94 to 337 trees
+  a fold
+- **What they use is the trade flow.** LightGBM's largest SHAP values are the last trade against
+  the mid and the trade imbalance over 1 to 30 s, then the mid's distance from its 30-second mean;
+  the book's imbalance is not in its top six
+- **On paper, the strongest 5-second predictions beat the spread.** Buying at the ask and selling
+  at the bid costs a full spread, 12.8 bps a round trip on average. One second ahead nothing
+  clears it: even LightGBM's strongest 1% earn 10.4 bps. Five seconds ahead, its strongest 20%
+  earn 17.3 bps (4.3 after the spread), the strongest 10% 20.4 (7.3) and the strongest 1% 30.0
+  (16.4)
+- **That is not yet a strategy.** The thresholds are chosen on the whole hour; the price is the
+  one seen on arrival, with no time for an order to reach the exchange; any size fills at the best
+  quote; the trades overlap (5-second holds, picked from rows 100 ms apart); and the bots react to
+  trades, mine included: the momentum traders that make trade flow predictive would chase my
+  orders too. Stage 6 trades against the exchange live, where none of this can be assumed away
+- **And it is one hour of 12 bots with simple rules.** The predictability is theirs, and a real
+  market would compete it away. What this stage proves is the pipeline, also run on two synthetic
+  markets of the same length whose answers are known:
+
+| Market | Ahead | Strongest feature (t) | Features with \|t\| > 3 | Ridge IC (t) | LightGBM IC (t) |
+|---|---|---|---:|---:|---:|
+| Noise | 1 s | vwap_5s_bps (1.7) | 0 | −0.002 (−0.2) | +0.017 (1.3) |
+| Noise | 5 s | depth_5 (−1.6) | 0 | +0.003 (0.1) | +0.018 (0.7) |
+| Zero intelligence | 1 s | imbalance_1 (40.0) | 13 | +0.198 (21.1) | +0.200 (16.2) |
+| Zero intelligence | 5 s | imbalance_1 (20.8) | 7 | +0.080 (7.0) | +0.014 (1.1) |
+
+- On noise, nothing scores, neither a feature nor a model. On zero intelligence, the book's
+  imbalance is the strongest feature, as it should be (with random orders, the thinner queue is
+  simply more likely to be taken out first), and the models find it
+- One miss: five seconds ahead on zero intelligence, LightGBM finds little (0.014, against ridge's
+  0.080). With a weak signal, early stopping kept it to between 1 and 62 trees a fold (a median
+  of 9)
+
+The study is one script, [`scripts/lob_study.py`](scripts/lob_study.py): it parses, checks,
+replays and audits the recording, runs every model walk-forward and both controls in about five
+minutes, and logs every model to MLflow. `quantlab lob train` does the same for one model.
+
 ## Usage
 
 ```bash
@@ -374,6 +548,14 @@ quantlab model train lightgbm --top 6 --bottom 6 --save runs/gbm   # a long-shor
 quantlab model train lstm --stride 5                        # train on every 5th date (the labels overlap anyway)
 quantlab model validate lightgbm                            # the same model under four validation schemes
 quantlab model runs                                         # every run so far, and the Sharpe luck alone would give
+
+quantlab lob record --seconds 3600                          # record the exchange's market data feed for an hour
+quantlab lob simulate zi --minutes 30                       # or a synthetic market: zi (zero intelligence) or noise
+quantlab lob sessions                                       # every recording: length, frames, size, gaps
+quantlab lob quality                                        # what the feed got wrong, what was missed, latency
+quantlab lob ic                                             # each order-book feature against the mid, 1 to 30 s ahead
+quantlab lob audit                                          # replay cut short at four points: no feature may change
+quantlab lob train lightgbm --horizon 5                     # walk-forward on order books: IC, edge vs spread, MLflow
 ```
 
 From Python:
@@ -420,6 +602,19 @@ experiment.score(data.frame["label"], 10)     # IC, Newey-West t, share of years
 experiment.folds, experiment.importance       # one row per retrain; mean |SHAP| of each input
 Backtest(panel, RankStrategy("prediction", top=6), signals=experiment.signals()).run()
 cross_validate(LSTM(lookback=20), data, PurgedKFold(5, embargo=10), features=signals)   # purged k-fold
+
+from quantlab.lob import evaluate
+from quantlab.lob.features import FEATURES, FeatureEngine, dataset, replay
+from quantlab.lob.recorder import Recorder
+from quantlab.lob.store import LobStore
+
+Recorder("ws://localhost:8080/ws", "data/lob").run(seconds=3600)   # raw frames, as received
+session = LobStore("data/lob").load("20261203-232448")   # books and trades, parsed once and cached
+samples = replay(session)                     # 26 features every 100 ms, from the same engine a live trader uses
+lob = dataset(samples, horizon_s=5)           # the mid's change over the next 5 s, in bps
+evaluate.ic_table(lob.frame, FEATURES, 5)     # IC with nothing centred on a future mean
+walk_forward(LightGBM(), lob, WalkForward(every=3000, min_train=9000), features=samples[FEATURES],
+             stride=10, scale="zscore")       # inputs scaled with each training window's own statistics
 ```
 
 ## Architecture
@@ -470,6 +665,25 @@ cross_validate(LSTM(lookback=20), data, PurgedKFold(5, embargo=10), features=sig
         |
         v
  Result: daily books, fills, orders --> Sharpe, drawdown, turnover, PSR, deflated Sharpe over a sweep
+
+ exchange WebSocket (every 50 ms, what changed: top 10 levels, up to 50 trades a symbol)
+        |
+        v
+ Recorder: every frame as received, stamped on arrival; a gzip member per second, checked before
+        |  it is written; files are .part until complete; reconnects with backoff, every gap recorded
+        |                                                                     (or: synthetic markets)
+        v
+ LobStore: raw frames, CRC-checked --> books, trades (resent trades dropped) --> Parquet cache
+        |               --> quality checks: crossed books, out-of-order levels, trade id gaps, stalls
+        |               --> segments: a reconnection or an unreadable second ends one
+        v
+ FeatureEngine, one event at a time (replayed for research, fed live in Stage 6):
+        |  book, order flow, trades and the mid's path; 26 features every 100 ms, windows in integers
+        v
+ labels: the mid 1, 5, 30 s later; walk-forward, inputs z-scored on each training window
+        |
+        v
+ IC from causally scaled features, uncentred labels; edge against the spread; MLflow
 ```
 
 | Decision | Why |
@@ -501,11 +715,21 @@ cross_validate(LSTM(lookback=20), data, PurgedKFold(5, embargo=10), features=sig
 | **Early stopping on a purged holdout, then a refit** | The most recent 20% of a window decides when to stop, for a fit on rows that end before it; the whole window is then refit with that many trees or epochs. |
 | **Fixed-shape prediction batches** | Matrix kernels round differently by shape, so a network's score for a row depended on which rows were scored with it. One batch shape makes every prediction reproducible bit for bit. |
 | **Small networks, on the CPU** | A few thousand weights suit a signal this weak and train in seconds; with a fixed seed a CPU run reproduces exactly, and CI trains every model. |
+| **Record raw frames, parse later** | The recorder writes exactly what came over the wire, stamped with its arrival time. Books, trades and features are a cache derived from it, so a parser bug is fixed by re-running, and a quality check can always look at the original. |
+| **Files written under a temporary name** | A file is `.part` until it is complete, synced to disk and renamed. A reader knows a finished file from one cut off by a crash, and reads the cut-off one up to its last complete line. |
+| **A gzip member per second, checked twice** | The first recording lost 17.5 minutes to two damaged spots, because a compressed stream cannot be read past damage. Now each second is a member of its own, checked by decompressing it before it is written and by its CRC-32 when it is read: damage costs a second, not the rest of the file. |
+| **Receive time, not exchange time** | A strategy can only act on data once it has arrived. Features are stamped when the frame arrived, so latency is in the data, not assumed away. |
+| **One streaming feature engine** | Research replays the recording through the same code a live trader will run, so the two cannot disagree. An independent vectorised implementation in the tests checks it. |
+| **Window sums in integers** | Shares, ticks and half-ticks squared: a running sum over an hour of updates is exact, so a feature never depends on how long the engine has been running. |
+| **A 30-second warm-up after every connection or lost second** | The longest window needs 30 seconds of data. Rows are not produced until it is full, and a reconnection or an unreadable stretch starts it again: a window across missing data would be wrong without saying so. |
+| **z-scores fitted per training window** | With three symbols, ranks across them mean little; the question is each symbol's own next move. Each retrain scales the inputs and target with its own rows' statistics, so no fold sees the scale of the future. |
+| **Nothing centred on a future mean** | Correlating within each minute centres the feature on the minute's mean, which holds the minute's future, and makes lookback features look mean-reverting on a random walk. Features are scaled with earlier rows only, labels are not centred. |
+| **Controls with known answers** | A noise market (nothing to predict) and a zero-intelligence market (the book's own mechanics predict the next move) go through the same pipeline: a leak shows up in the first, a broken pipeline in the second. |
 | **MLflow as the ledger of trials** | Every run is recorded with its parameters, data fingerprint, metrics and returns, in a SQLite store. The deflated Sharpe counts them all, so the best of many tries is judged as one of many. |
 
 ## Testing
 
-**148 tests** (plus a live Yahoo test, run with `pytest -m network`), run on every push by GitHub Actions:
+**172 tests** (plus a live Yahoo test, run with `pytest -m network`), run on every push by GitHub Actions:
 
 - **Adjustment:** hand-worked splits, dividends, same-day split and dividend, non-trading ex-dates,
   and a **property-based test** (Hypothesis, 200 random price paths with random splits and
@@ -545,6 +769,20 @@ cross_validate(LSTM(lookback=20), data, PurgedKFold(5, embargo=10), features=sig
   planted nonlinear signal that only LightGBM and the MLP find, and a lagged one that only an LSTM
   with a long enough window finds; the truncation audit for all four learned models, bit for bit,
   with triple-barrier labels and a halt across a retrain; save and load, MLflow tracking, the CLI
+- **Order books:** the recorder against a local WebSocket server that drops the first connection:
+  every frame recorded once, in order, with its connection number, the gap logged, files rotated
+  and renamed; a file cut off by a crash at any byte reads back as a prefix of what was written,
+  never junk; a damaged member and a member with a bad CRC-32 each cost exactly their second and
+  start a new segment; a compressor that corrupts its output (once, or every time at a level) is
+  caught before anything is written; resent trades kept once; a planted example of each of the
+  eleven feed problems found; features by hand (spread, imbalance, microprice, order flow, trade
+  flow, returns, volatility, timers) on a hand-made session; the streaming engine against an
+  independent vectorised implementation, all 26 features to 1e-9; the truncation audit clean, and
+  catching a planted centred return; a reconnection or a lost stretch restarts every window, and
+  no label reaches across either; z-scores fitted on training rows only (rewriting the last fold's
+  inputs changes no earlier prediction); on a noise market no feature or model scores, while the
+  planted look-ahead does; on a zero-intelligence market the imbalance and the microprice predict
+  the next second, and a walk-forward ridge learns it; the CLI
 
 ## Roadmap
 
@@ -554,6 +792,6 @@ cross_validate(LSTM(lookback=20), data, PurgedKFold(5, embargo=10), features=sig
 | 2 | Feature pipeline and labelling, with tests that no feature sees the future | ✅ |
 | 3 | Event-driven backtester: fees, slippage, latency; Sharpe, drawdown, deflated Sharpe | ✅ |
 | 4 | Models (baseline, LightGBM, PyTorch) with walk-forward and purged cross-validation, MLflow | ✅ |
-| 5 | Exchange recorder and order-book features (microprice, imbalance) | |
+| 5 | Exchange recorder and order-book features (microprice, imbalance) | ✅ |
 | 6 | Live trading client against the exchange, risk controls, dashboard | |
 | 7 | Results write-up and demo | |

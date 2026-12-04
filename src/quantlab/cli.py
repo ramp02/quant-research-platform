@@ -20,6 +20,11 @@
     quantlab model validate lightgbm                     four validation schemes side by side
     quantlab model runs                                  every tracked run (the ledger of trials)
 
+    quantlab lob record --seconds 3600                   record the exchange's order books
+    quantlab lob quality                                 what the feed got wrong, what was missed
+    quantlab lob ic                                      order-book features' IC, 1 to 30 seconds ahead
+    quantlab lob train lightgbm                          walk-forward on order books, in MLflow
+
 ``--data DIR`` (or the ``QUANTLAB_DATA`` environment variable) picks the store; the default is
 ``./data``. ``--source synthetic`` uses generated data, no network needed.
 """
@@ -46,6 +51,7 @@ from .data.yahoo import YahooSource
 from .features import default_features, load_panel, lookback_audit, truncation_audit
 from .features.audit import default_cuts
 from .labels import KINDS, LabelSpec
+from .lob import commands as lob_commands
 from .models import MODELS, PurgedKFold, ShuffledKFold, WalkForward, cross_validate, walk_forward
 
 #: A default research universe: liquid large caps across sectors, plus the S&P 500 ETF as benchmark.
@@ -170,11 +176,14 @@ def main(argv: list[str] | None = None) -> int:
     validate.add_argument("--embargo", type=int, default=None, help="sessions after each test fold (default: horizon)")
     for q in (train, runs):
         q.add_argument("--experiment", default="quantlab", help="MLflow experiment (one per data set and period)")
+    lob_commands.add_parser(sub)
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(message)s")
     pd.set_option("display.width", 200)
     pd.set_option("display.max_rows", 200)
+    if args.command == "lob":
+        return lob_commands.run(args)
     store = ParquetStore(args.data)
 
     if args.command in ("fetch", "update"):

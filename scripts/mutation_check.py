@@ -1,7 +1,7 @@
 """Plants one realistic bug at a time and checks that the tests catch it.
 
     python scripts/mutation_check.py              every mutation
-    python scripts/mutation_check.py models       only the model pipeline's (or: backtest)
+    python scripts/mutation_check.py models       only the model pipeline's (or: backtest, lob)
 
 A test suite that passes proves little until it has been seen to fail. Each mutation below is a
 bug that would quietly flatter results, and the tests must fail for every one. The source is
@@ -19,6 +19,7 @@ SOURCE = ROOT / "src" / "quantlab"
 
 BACKTEST = "tests/test_backtest.py"
 MODELS = "tests/test_models.py"
+LOB = "tests/test_lob.py"
 
 MUTATIONS = [
     # ---------------------------------------------------------------- Stage 3: the backtester
@@ -58,6 +59,21 @@ MUTATIONS = [
      "return self.take(self.t0 < first), self.take(self.t0 >= first)", MODELS),
     ("LSTM windows reach one day ahead", "models/neural.py",
      "np.arange(1 - self.lookback, 1)", "np.arange(2 - self.lookback, 2)", MODELS),
+    # ---------------------------------------------------------------- Stage 5: order books
+    ("a row sees a frame that arrived after it", "lob/features.py",
+     "while grid < t:", "while grid < t - 50_000_000:", LOB),
+    ("order flow at the ask counted the wrong way", "lob/features.py",
+     "- (aq if ask <= pa else 0) + (paq if ask >= pa else 0)", "+ (aq if ask <= pa else 0) - (paq if ask >= pa else 0)",
+     LOB),
+    ("z-scores fitted on the rows being predicted too", "models/experiment.py",
+     "context = zscores(self.raw, self.raw.iloc[self.rows[rows]])", "context = zscores(self.raw, self.raw)", LOB),
+    ("trades resent in a snapshot counted twice", "lob/store.py",
+     'trades = (trades.drop_duplicates(["symbol", "id"], keep="first")', "trades = (trades", LOB),
+    ("features run on across frames that were lost", "lob/store.py",
+     "here = segment + (lost or connection != last_connection)", "here = segment + (connection != last_connection)",
+     LOB),
+    ("a gzip member written without its check", "lob/recorder.py",
+     "if zlib.decompress(member, 31) == data:", "if True:", LOB),
 ]
 
 

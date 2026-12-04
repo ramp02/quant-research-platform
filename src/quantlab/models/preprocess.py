@@ -44,6 +44,15 @@ def cross_sectional_ranks(frame: pd.DataFrame, columns: list[str] | None = None)
     return scaled.where(counts > 1, 0.0).fillna(0.0)
 
 
+def zscores(frame: pd.DataFrame, fit: pd.DataFrame, clip: float = 5.0) -> pd.DataFrame:
+    """Each column of ``frame`` standardised with the mean and standard deviation of ``fit`` (the
+    training rows, so nothing about the rows being predicted leaks in) and clipped to ``clip``
+    standard deviations. A missing value, or a column constant in ``fit``, becomes 0: the mean."""
+    mean, std = fit.mean(), fit.std(ddof=0)
+    scaled = (frame - mean) / std.where(std > 0)
+    return scaled.clip(-clip, clip).fillna(0.0)
+
+
 def window_weights(entry: np.ndarray, t1: np.ndarray, symbols: np.ndarray, calendar: np.ndarray) -> np.ndarray:
     """Each label's average uniqueness among the given labels of the same symbol, with bars
     counted on ``calendar`` (the sorted session dates): the weights a model trained on exactly
