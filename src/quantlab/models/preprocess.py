@@ -44,13 +44,37 @@ def cross_sectional_ranks(frame: pd.DataFrame, columns: list[str] | None = None)
     return scaled.where(counts > 1, 0.0).fillna(0.0)
 
 
+@dataclass
+class Scaler:
+    """Standardises columns with a mean and standard deviation fitted once, then clips them to
+    ``clip`` standard deviations. A missing value, or a column that was constant when fitted,
+    becomes 0: the mean. A live trader saves the fitted values with its model, so a row is scaled
+    exactly as the training rows were."""
+
+    mean: pd.Series
+    std: pd.Series                 # missing where the column was constant
+    clip: float = 5.0
+
+    @classmethod
+    def fit(cls, rows: pd.DataFrame, clip: float = 5.0) -> "Scaler":
+        std = rows.std(ddof=0)
+        return cls(rows.mean(), std.where(std > 0), clip)
+
+    def transform(self, frame: pd.DataFrame) -> pd.DataFrame:
+        return ((frame - self.mean) / self.std).clip(-self.clip, self.clip).fillna(0.0)
+
+    def transform_row(self, values: np.ndarray) -> np.ndarray:
+        """One row, as a vector in the fitted columns' order: the same arithmetic as
+        :meth:`transform`, without pandas, for the live trader."""
+        scaled = (np.asarray(values, dtype=float) - self.mean.to_numpy()) / self.std.to_numpy()
+        return np.nan_to_num(np.clip(scaled, -self.clip, self.clip), nan=0.0)
+
+
 def zscores(frame: pd.DataFrame, fit: pd.DataFrame, clip: float = 5.0) -> pd.DataFrame:
     """Each column of ``frame`` standardised with the mean and standard deviation of ``fit`` (the
     training rows, so nothing about the rows being predicted leaks in) and clipped to ``clip``
     standard deviations. A missing value, or a column constant in ``fit``, becomes 0: the mean."""
-    mean, std = fit.mean(), fit.std(ddof=0)
-    scaled = (frame - mean) / std.where(std > 0)
-    return scaled.clip(-clip, clip).fillna(0.0)
+    return Scaler.fit(fit, clip).transform(frame)
 
 
 def window_weights(entry: np.ndarray, t1: np.ndarray, symbols: np.ndarray, calendar: np.ndarray) -> np.ndarray:

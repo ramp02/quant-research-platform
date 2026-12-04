@@ -168,6 +168,50 @@ class LobStore:
         return parsed
 
 
+#: What a frame that cannot be read raises: bad JSON, a message missing a field or of the wrong shape.
+UNREADABLE = (TypeError, ValueError, KeyError, AttributeError, IndexError)
+
+
+@dataclass
+class Frame:
+    """The messages of one frame. ``books``: ``(symbol, bid levels, ask levels, levels)``, the levels
+    a row of ``4 * DEPTH`` integers (bid prices, bid quantities, ask prices, ask quantities, 0 where
+    the book is shallower). ``trades``: ``(symbol, id, time ms, side, price, quantity)`` in the order
+    sent, ``side`` +1 when the buyer was the aggressor. ``decimals`` is None unless the frame says."""
+
+    books: list = field(default_factory=list)
+    trades: list = field(default_factory=list)
+    symbols: dict = field(default_factory=dict)
+    decimals: int | None = None
+    kinds: Counter = field(default_factory=Counter)
+
+
+def read_frame(text: str) -> Frame:
+    """One frame's messages. The parser and the live trader both read frames with this, so they
+    cannot disagree about what a frame said. A frame that cannot be read raises one of
+    :data:`UNREADABLE`, and nothing in it is used."""
+    frame = Frame()
+    for m in json.loads(text):
+        kind = m.get("type")
+        frame.kinds[f"messages_{kind}"] += 1
+        if kind == "book":
+            bids, asks = m["bids"][:DEPTH], m["asks"][:DEPTH]
+            row = np.zeros(4 * DEPTH, dtype=np.int64)
+            for i, (price, quantity) in enumerate(bids):
+                row[i], row[DEPTH + i] = price, quantity
+            for i, (price, quantity) in enumerate(asks):
+                row[2 * DEPTH + i], row[3 * DEPTH + i] = price, quantity
+            frame.books.append((int(m["symbol"]), len(bids), len(asks), row))
+        elif kind == "trades":
+            for t in m["trades"]:
+                frame.trades.append((int(m["symbol"]), int(t["id"]), int(t["time"]), SIDES[t["side"]],
+                                     int(t["price"]), int(t["qty"])))
+        elif kind == "symbols":
+            frame.decimals = m["decimals"] if frame.decimals is None else frame.decimals
+            frame.symbols.update({int(s["id"]): s["name"] for s in m["symbols"]})
+    return frame
+
+
 def parse(frames, name: str = "session", info: SessionInfo | None = None) -> Session:
     """Books and trades from ``(receive time, connection, frame text)`` tuples, with ``None``
     where frames were lost (see :meth:`LobStore.frames`).
@@ -186,37 +230,18 @@ def parse(frames, name: str = "session", info: SessionInfo | None = None) -> Ses
             received, connection, text = item               # None: frames were lost here
             number = len(frame_rows)
             here = segment + (lost or connection != last_connection)
-            books_here, trades_here, symbols_here, kinds = [], [], {}, Counter()
-            decimals_here = decimals
-            for m in json.loads(text):
-                kind = m.get("type")
-                kinds[f"messages_{kind}"] += 1
-                if kind == "book":
-                    bids, asks = m["bids"][:DEPTH], m["asks"][:DEPTH]
-                    row = np.zeros(4 * DEPTH, dtype=np.int64)
-                    for i, (price, quantity) in enumerate(bids):
-                        row[i], row[DEPTH + i] = price, quantity
-                    for i, (price, quantity) in enumerate(asks):
-                        row[2 * DEPTH + i], row[3 * DEPTH + i] = price, quantity
-                    books_here.append((number, received, connection, here, int(m["symbol"]), len(bids), len(asks), row))
-                elif kind == "trades":
-                    for t in m["trades"]:
-                        trades_here.append((number, received, connection, here, int(m["symbol"]), int(t["id"]),
-                                            int(t["time"]), SIDES[t["side"]], int(t["price"]), int(t["qty"])))
-                elif kind == "symbols":
-                    decimals_here = m["decimals"] if decimals_here is None else decimals_here
-                    symbols_here.update({int(s["id"]): s["name"] for s in m["symbols"]})
-        except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+            frame = read_frame(text)
+        except UNREADABLE:
             counts["frames_unreadable"] += item is not None
             counts["holes"] += not lost                     # a run of lost frames is one hole
             lost = True
             continue
         frame_rows.append((received, connection, here))
-        book_rows += books_here
-        trade_rows += trades_here
-        symbols.update(symbols_here)
-        decimals = decimals_here
-        counts.update(kinds)
+        book_rows += [(number, received, connection, here, *b) for b in frame.books]
+        trade_rows += [(number, received, connection, here, *t) for t in frame.trades]
+        symbols.update(frame.symbols)
+        decimals = frame.decimals if decimals is None else decimals
+        counts.update(frame.kinds)
         segment, last_connection, lost = here, connection, False
     frames_frame = pd.DataFrame(frame_rows, columns=["recv_ns", "connection", "segment"],
                                 dtype=np.int64).rename_axis("frame")

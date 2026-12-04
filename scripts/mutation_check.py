@@ -1,7 +1,7 @@
 """Plants one realistic bug at a time and checks that the tests catch it.
 
     python scripts/mutation_check.py              every mutation
-    python scripts/mutation_check.py models       only the model pipeline's (or: backtest, lob)
+    python scripts/mutation_check.py models       only the model pipeline's (or: backtest, lob, live)
 
 A test suite that passes proves little until it has been seen to fail. Each mutation below is a
 bug that would quietly flatter results, and the tests must fail for every one. The source is
@@ -20,6 +20,7 @@ SOURCE = ROOT / "src" / "quantlab"
 BACKTEST = "tests/test_backtest.py"
 MODELS = "tests/test_models.py"
 LOB = "tests/test_lob.py"
+LIVE = "tests/test_live.py"
 
 MUTATIONS = [
     # ---------------------------------------------------------------- Stage 3: the backtester
@@ -74,6 +75,29 @@ MUTATIONS = [
      LOB),
     ("a gzip member written without its check", "lob/recorder.py",
      "if zlib.decompress(member, 31) == data:", "if True:", LOB),
+    # ---------------------------------------------------------------- Stage 6: live trading
+    ("a live grid step sees the frame after it", "live/feed.py",
+     "        else:\n            self.sample_before(t, on_grid)\n        self._apply(t, frame)\n",
+     "        self._apply(t, frame)\n        if not started:\n            self.sample_before(t, on_grid)\n", LIVE),
+    ("live features count a resent trade twice", "live/feed.py",
+     "if key in self.seen:", "if False:", LIVE),
+    ("paper fills at the mid, not across the spread", "live/trader.py",
+     "touch = request.ask if request.side > 0 else request.bid", "touch = request.mid", LIVE),
+    ("fills booked with the cash the wrong way", "live/trader.py",
+     "self.cash -= side * m.price * m.quantity", "self.cash += side * m.price * m.quantity", LIVE),
+    ("a halt that does not flatten", "live/trader.py",
+     "self.flatten(self.now, reason)", "pass", LIVE),
+    ("an exit that keeps missing never goes at market", "live/trader.py",
+     'if why == "flatten" or position.misses >= s.exit_tries:', 'if why == "flatten":', LIVE),
+    ("buying more counts as getting out", "live/risk.py",
+     "reduces = here.position != 0 and side == -_sign(here.position) and quantity <= abs(here.position)",
+     "reduces = here.position != 0 and quantity <= abs(here.position)", LIVE),
+    ("stale market data checked in the wrong unit", "live/risk.py",
+     "if data_age_ms > limits.stale_ms:", "if data_age_ms > limits.stale_ms * 1000:", LIVE),
+    ("a failed disk goes unnoticed", "live/runner.py",
+     "self.failed = str(error)", "pass", LIVE),
+    ("the dashboard's path hidden by its module's name", "live/commands.py",
+     "from .dashboard import render  # noqa: F401", "from . import dashboard  # noqa: F401", LIVE),
 ]
 
 

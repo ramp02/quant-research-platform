@@ -25,6 +25,11 @@
     quantlab lob ic                                      order-book features' IC, 1 to 30 seconds ahead
     quantlab lob train lightgbm                          walk-forward on order books, in MLflow
 
+    quantlab live train --model lightgbm                 the order-book model, calibrated for trading
+    quantlab live paper MODEL                            the strategy on a recording, filled on paper
+    quantlab live run MODEL --minutes 60                 trade the exchange live, with risk limits
+    quantlab live report                                 P&L, execution, paper against live, ledger check
+
 ``--data DIR`` (or the ``QUANTLAB_DATA`` environment variable) picks the store; the default is
 ``./data``. ``--source synthetic`` uses generated data, no network needed.
 """
@@ -51,6 +56,7 @@ from .data.yahoo import YahooSource
 from .features import default_features, load_panel, lookback_audit, truncation_audit
 from .features.audit import default_cuts
 from .labels import KINDS, LabelSpec
+from .live import commands as live_commands
 from .lob import commands as lob_commands
 from .models import MODELS, PurgedKFold, ShuffledKFold, WalkForward, cross_validate, walk_forward
 
@@ -177,6 +183,7 @@ def main(argv: list[str] | None = None) -> int:
     for q in (train, runs):
         q.add_argument("--experiment", default="quantlab", help="MLflow experiment (one per data set and period)")
     lob_commands.add_parser(sub)
+    live_commands.add_parser(sub)
 
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format="%(message)s")
@@ -184,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
     pd.set_option("display.max_rows", 200)
     if args.command == "lob":
         return lob_commands.run(args)
+    if args.command == "live":
+        return live_commands.run(args)
     store = ParquetStore(args.data)
 
     if args.command in ("fetch", "update"):

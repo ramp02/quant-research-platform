@@ -25,7 +25,7 @@ from ..dataset import Dataset
 from ..evaluate import daily_ic, newey_west_t
 from .base import Model
 from .cv import WalkForward, label_times
-from .preprocess import TrainingSet, cross_sectional_ranks, default_inputs, window_weights, zscores
+from .preprocess import Scaler, TrainingSet, cross_sectional_ranks, default_inputs, window_weights, zscores
 
 #: How inputs and target are put on one scale. ``ranks``: across the symbols on each date (Stage 4's
 #: daily stock panel). ``zscore``: each input standardised with the training rows' own mean and
@@ -216,6 +216,25 @@ def cross_validate(model: Model, data: Dataset, splitter, *, features: pd.DataFr
             "seconds": round(time.perf_counter() - started, 3), **fitted.describe(),
         })
     return _experiment(parts, folds, importance, _info(model, data, x, splitter) | {"scale": scale})
+
+
+def fit_all(model: Model, data: Dataset, *, features: pd.DataFrame | None = None, inputs: list[str] | None = None,
+            stride: int = 1, weights: bool = True) -> tuple[Model, Scaler, dict]:
+    """``model`` fitted on every labelled row (every ``stride``-th date), with inputs and target
+    z-scored as :func:`walk_forward` does with ``scale="zscore"``: the model a live system runs
+    once the out-of-sample record has said it is worth running. Returns the fitted model, the
+    :class:`Scaler` its inputs need, and the training details (the target's mean and standard
+    deviation, the rows, the inputs)."""
+    if stride < 1:
+        raise ValueError("stride must be at least 1")
+    x = _Inputs(data, features, inputs, "zscore")
+    rows = np.flatnonzero(np.searchsorted(x.calendar, x.t0) % stride == 0)
+    training, _ = x.fold(rows, weights)
+    fitted = model.clone().fit(training)
+    label = x.frame["label"].to_numpy(dtype=float)[rows]
+    details = {"inputs": x.names, "rows": int(len(rows)), "stride": stride, "weights": weights,
+               "target_mean": float(label.mean()), "target_std": float(label.std()), **fitted.describe()}
+    return fitted, Scaler.fit(x.raw.iloc[x.rows[rows]]), details
 
 
 def _info(model: Model, data: Dataset, x: _Inputs, splitter) -> dict:

@@ -9,9 +9,9 @@ and MLflow tracking (:mod:`.tracking`). LightGBM, PyTorch and MLflow are importe
 from .base import FeatureModel, Model, Ridge
 from .boosting import LightGBM
 from .cv import PurgedKFold, ShuffledKFold, WalkForward
-from .experiment import Experiment, cross_validate, walk_forward
+from .experiment import Experiment, cross_validate, fit_all, walk_forward
 from .neural import LSTM, MLP
-from .preprocess import TrainingSet, cross_sectional_ranks, default_inputs
+from .preprocess import Scaler, TrainingSet, cross_sectional_ranks, default_inputs
 
 #: Model names for the command line, each with its default settings.
 MODELS = {
@@ -23,7 +23,7 @@ MODELS = {
 }
 
 __all__ = [
-    "Experiment", "FeatureModel", "LightGBM", "LSTM", "MLP", "MODELS", "Model", "PurgedKFold", "Ridge",
+    "Experiment", "FeatureModel", "LightGBM", "LSTM", "MLP", "MODELS", "Model", "PurgedKFold", "Ridge", "Scaler",
     "ShuffledKFold", "TrainingSet", "WalkForward", "cross_sectional_ranks", "cross_validate", "default_inputs",
-    "walk_forward",
+    "fit_all", "walk_forward",
 ]

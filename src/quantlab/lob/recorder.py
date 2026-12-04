@@ -26,6 +26,7 @@ import gzip
 import json
 import logging
 import os
+import queue
 import threading
 import time
 import zlib
@@ -160,20 +161,111 @@ class RawWriter:
         self.index += 1
 
 
+class WriterError(RuntimeError):
+    """A :class:`BackgroundWriter`'s thread failed (a full or broken disk); nothing more is written."""
+
+
+class BackgroundWriter:
+    """A :class:`RawWriter` on a thread of its own. :meth:`write` only queues the line: compressing,
+    writing and syncing happen on the writer's thread, so a slow disk never stalls the thread that
+    writes (in a live run, the one that trades). The files are what the RawWriter alone would write:
+    each line carries the writer's clock as it was queued, and members and rotations follow it.
+
+    If the disk fails, the next :meth:`write` raises :class:`WriterError` (not an OSError, which the
+    recorder would take for a lost connection), and so does :meth:`close`."""
+
+    def __init__(self, folder: Path, rotate_seconds: float, flush_seconds: float, name: str = "writer"):
+        self.raw = RawWriter(folder, rotate_seconds, flush_seconds)
+        self.error: BaseException | None = None
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def write(self, line: str, now: float | None = None) -> None:
+        self._check()
+        self._queue.put((line, time.monotonic() if now is None else now))
+
+    def idle(self, now: float | None = None) -> None:
+        self._check()                                  # the writer's thread flushes on its own
+
+    def close(self) -> None:
+        if self._thread.is_alive():
+            self._queue.put(None)
+            self._thread.join()
+        self._check()
+
+    @property
+    def files(self) -> list[str]:
+        return self.raw.files
+
+    @property
+    def members(self) -> int:
+        return self.raw.members
+
+    @property
+    def recompressed(self) -> int:
+        return self.raw.recompressed
+
+    def _check(self) -> None:
+        if self.error is not None:
+            raise WriterError(f"writing {self.raw.folder} failed: {self.error!r}") from self.error
+
+    def _run(self) -> None:
+        raw = self.raw
+        try:
+            while True:
+                try:
+                    item = self._queue.get(timeout=0.1)
+                except queue.Empty:
+                    raw.idle()
+                    continue
+                if item is None:
+                    break
+                raw.write(*item)
+        except BaseException as error:                 # noqa: BLE001 - handed to the writing thread
+            self.error = error
+        finally:
+            try:
+                raw.close()
+            except BaseException as error:             # noqa: BLE001
+                self.error = self.error or error
+
+
+class Listener:
+    """What a live trader plugs into the recorder: every frame as it is recorded, a call whenever
+    the wait for a frame times out, and word of a lost connection. :meth:`wait` says how long the
+    recorder may wait for a frame before calling :meth:`on_idle` (until the next grid step, say)."""
+
+    def wait(self) -> float:
+        return 0.5
+
+    def on_frame(self, received_ns: int, connection: int, text: str) -> None:
+        pass
+
+    def on_idle(self) -> None:
+        pass
+
+    def on_lost(self, why: str) -> None:
+        pass
+
+
 class Recorder:
     """Connects to a market data WebSocket and records every frame until stopped.
 
     A dropped connection is retried with backoff and recorded as a gap; the exchange sends a full
     snapshot to every new connection, so the book is complete again from the first frame back.
+    A :class:`Listener` sees every frame exactly as it was recorded.
     """
 
     def __init__(self, url: str, root: str | Path, rotate_seconds: float = 600.0, flush_seconds: float = 1.0,
-                 session: str | None = None, connect_timeout: float = 5.0, max_backoff: float = 10.0):
+                 session: str | None = None, connect_timeout: float = 5.0, max_backoff: float = 10.0,
+                 listener: Listener | None = None):
         self.url = url
         self.root = Path(root)
         self.rotate_seconds, self.flush_seconds = rotate_seconds, flush_seconds
         self.session = session
         self.connect_timeout, self.max_backoff = connect_timeout, max_backoff
+        self.listener = listener or Listener()
         self.stop_event = threading.Event()
         self.info: SessionInfo | None = None
 
@@ -191,7 +283,7 @@ class Recorder:
         (folder / "raw").mkdir(parents=True, exist_ok=False)
         info = self.info = SessionInfo(session=name, url=self.url, started_ns=started)
         info.save(folder)
-        writer = RawWriter(folder / "raw", self.rotate_seconds, self.flush_seconds)
+        writer = BackgroundWriter(folder / "raw", self.rotate_seconds, self.flush_seconds, name="recorder-writer")
         deadline = None if seconds is None else time.monotonic() + seconds
         backoff, gap = 0.25, None
         last_frame = started
@@ -220,10 +312,12 @@ class Recorder:
                             left = remaining()
                             if left is not None and left <= 0:
                                 break
+                            wait = min(0.5 if left is None else min(0.5, left), self.listener.wait())
                             try:
-                                frame = ws.recv(timeout=0.5 if left is None else min(0.5, left))
+                                frame = ws.recv(timeout=max(wait, 0.0))
                             except TimeoutError:
                                 writer.idle()
+                                self.listener.on_idle()
                                 continue
                             now = time.time_ns()
                             if gap is not None:
@@ -235,6 +329,7 @@ class Recorder:
                             if "\n" in frame:
                                 frame = frame.replace("\r", " ").replace("\n", " ")
                             writer.write(f"{now} {connection} {frame}\n")
+                            self.listener.on_frame(now, connection, frame)
                             last_frame = now
                             info.frames += 1
                             info.bytes += len(frame)
@@ -247,6 +342,7 @@ class Recorder:
                 except (ConnectionClosed, OSError) as error:
                     gap = Gap(connection=connection, lost_ns=last_frame, reason=type(error).__name__)
                     log.warning("connection %d lost (%s); reconnecting", connection, error)
+                    self.listener.on_lost(f"market data connection {connection} lost: {type(error).__name__}")
                 info.save(folder)
         except KeyboardInterrupt:
             log.info("stopped by keyboard interrupt")

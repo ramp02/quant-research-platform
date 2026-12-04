@@ -1,0 +1,11 @@
+what,thread,count,total_ms,median_ms,max_ms
+idle,MainThread,113,2382.3,16.27,101.1
+wait overran,MainThread,40,597.3,13.19,36.9
+gc0,dashboard,138,196.6,1.35,2.6
+gc1,dashboard,85,135.3,1.58,2.7
+frame,MainThread,4,68.9,13.07,30.1
+gc1,MainThread,28,51.5,1.68,5.5
+gc0,MainThread,19,40.1,1.79,5.0
+gc2,MainThread,3,38.8,1.87,35.3
+gc2,dashboard,8,27.4,3.14,4.8
+gc0,Thread-1 (recv_events),3,11.6,3.34,5.0

@@ -101,6 +101,13 @@ class FeatureEngine:
         self.state = {s: _Symbol() for s in self.symbols}
         self.since = t
 
+    def add(self, symbol: int) -> None:
+        """A symbol first seen after the engine started (a live trader learns the symbols from the
+        feed). Its state starts empty, exactly as if it had been known from the start."""
+        if symbol not in self.state:
+            self.symbols = sorted([*self.symbols, symbol])
+            self.state[symbol] = _Symbol()
+
     # ------------------------------------------------------------------ events
 
     def on_book(self, symbol: int, t: int, bid_px, bid_qty, ask_px, ask_qty, bid_levels: int, ask_levels: int):
