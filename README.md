@@ -609,10 +609,35 @@ within 30 ms of it: the orders had reached the exchange, which was not processin
 garbage collection: the exchange ran with the JVM's GC and safepoint logging, and none of its
 pauses during the run (the longest 23 ms) overlapped a slow acknowledgement. And it is not the
 trader: the hour recorded for Stage 5, with only the bots trading, has the same pauses, 11 a
-minute. Finding the cause is the exchange's next job; Java Flight Recorder can show what each of
-its threads was waiting on.
+minute.
 
 ![Decision lag before and after, and slow acknowledgements against a silent feed](docs/live_latency.png)
+
+**Fixed in the exchange, then run again.** Java Flight Recorder found the cause: the exchange's
+sequencer writes every batch to its journal before the batch is matched, and with the journal on
+the laptop's hard disk, Windows sometimes held that small write for over a second. The exchange
+now copies each batch into a memory-mapped journal, and a background thread does all the waiting
+for the disk ([the investigation](https://github.com/ramp02/low-latency-exchange/blob/main/docs/BENCHMARKS.md#4-a-pause-the-trading-bots-found)).
+Then the same run again, against the fixed exchange: the same model, strategy, limits and bot seed,
+for 40 minutes, with a fresh journal and ledger on the same hard disk.
+
+| | The 40-minute run, before the fix | The rerun, after the fix |
+|---|---:|---:|
+| Orders acknowledged in more than 50 ms | 64 of 842 | **0** of 837 |
+| Slowest acknowledgement | 1.04 s | **4.5 ms** |
+| 90th and 99th percentile acknowledgement | 2.0 ms and 730 ms | 1.0 ms and 2.4 ms |
+| Times nothing traded for 0.4 s or more, by the exchange's clock | 371, up to 1.8 s | **none**; the longest gap between trades was 96 ms |
+| Entries refused for stale market data | 10 | 0 |
+| Decision lag, 99th percentile (the trader's own) | 4.7 ms | 4.9 ms |
+
+The median acknowledgement stayed at 0.56 ms: the fix removed the tail, and the trader's own timing
+did not change. Every check passed on the rerun too: all 1,848,600 live feature values equal their
+replay, the predictions match to 0.0, 888 of 888 fills match the exchange's ledger, and no event
+was lost. It made +550.88 over 403 round trips, 8.8 bps a trip against 9.7, well inside the noise
+(the standard error is 1.1 to 1.2 bps a trip in each run; the same seed does not give the same
+market, because the bots react to timing and to the trader's orders). Live trailed paper on its own
+market data by 1.1 bps a trip, against 0.9 before, so the pauses had cost a 5-second strategy very
+little. The rerun's tables are in [`docs/live_rerun`](docs/live_rerun).
 
 **Proof**
 
@@ -679,7 +704,9 @@ The run: the exchange's jar on a fresh journal and ledger, its bots with
 `python bots/run_bots.py --seconds 2520 --seed 11`, and
 `quantlab live run 20261203-232448-lightgbm-5s --minutes 40 --ledger <the exchange's ledger.db>`.
 Then `quantlab live report <run> --out docs` writes every table here, and
-[`scripts/plot_live.py`](scripts/plot_live.py) draws the charts.
+[`scripts/plot_live.py`](scripts/plot_live.py) draws the charts. The rerun used the same commands,
+with the exchange built at [`4ab223c`](https://github.com/ramp02/low-latency-exchange/commit/4ab223c),
+and `--out docs/live_rerun`.
 
 ## Usage
 
