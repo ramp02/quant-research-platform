@@ -95,7 +95,7 @@ The demo starts the exchange on a fresh journal, then its 12 trading bots, then 
 the model in [`models/lightgbm-5s`](models/lightgbm-5s), and opens the trader's dashboard in your
 browser. At the end it writes the run's report, with Stage 6's three checks, stops every process
 it started and deletes the exchange's journal. While it runs, the exchange listens on ports 9000
-and 8080.
+and 8080 for programs on the same computer only: other machines cannot connect to it.
 
 ## Testing
 
