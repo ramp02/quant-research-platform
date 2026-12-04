@@ -5,6 +5,7 @@ exchange, and report on a run.
     quantlab live paper MODEL [SESSION]                 the strategy on a recording, filled on paper
     quantlab live run MODEL --minutes 60                trade the exchange (and record what it sent)
     quantlab live report [RUN] --ledger FILE            what a run did, against replay and the ledger
+    quantlab live demo --exchange PATH --minutes 5      the exchange, its bots and a run, on this machine
 
 Models are saved in ``DATA/live/models/<name>``; runs in ``DATA/live/<session>``. A run is a client
 of the exchange: it connects out to the order port and the market data WebSocket and listens on
@@ -27,7 +28,7 @@ import numpy as np
 import pandas as pd
 
 from ..lob import evaluate
-from ..lob.features import FEATURES, dataset, replay
+from ..lob.features import FEATURES, WARMUP_S, dataset, replay
 from ..lob.recorder import Recorder, session_name
 from ..lob.store import LobStore
 from .model import KINDS, LiveModel, train
@@ -66,6 +67,13 @@ def add_parser(sub) -> None:
     q.add_argument("run", nargs="?", default=None, help="a run in DATA/live (default: the latest)")
     q.add_argument("--ledger", default=None, help="the exchange's ledger file (default: the run's)")
     q.add_argument("--out", default=None, help="also write the tables as CSV files into this folder")
+    q = lsub.add_parser("demo", help="start the exchange and its bots, trade them for a few minutes, report")
+    q.add_argument("--exchange", required=True, help="a clone of low-latency-exchange, built (target/exchange-server.jar)")
+    q.add_argument("--minutes", type=float, default=5.0)
+    q.add_argument("--model", default=None, help="a model folder (default: models/lightgbm-5s in this repository)")
+    q.add_argument("--seed", type=int, default=11, help="the bots' random seed")
+    q.add_argument("--no-browser", action="store_true", help="do not open the dashboard in the browser")
+    q.add_argument("--keep-journal", action="store_true", help="keep the exchange's journal (64 MB segments)")
 
 
 def _strategy_args(q) -> None:
@@ -110,7 +118,29 @@ def run(args: argparse.Namespace) -> int:
         return _paper(args, data)
     if args.action == "run":
         return _run(args, data)
+    if args.action == "demo":
+        return _demo(args, data)
     return _report(args, data)
+
+
+# ---------------------------------------------------------------------- demo
+
+
+def _demo(args, data: Path) -> int:
+    from . import demo
+
+    exchange = Path(args.exchange)
+    model = Path(args.model) if args.model else demo.MODEL
+    found = demo.problems(exchange, model)
+    if args.minutes < 1:
+        found.append(f"--minutes {args.minutes:g} is too short: the trader spends its first {WARMUP_S:g} s warming "
+                     "up, so give it at least 1 minute")
+    for problem in found:
+        print(problem, file=sys.stderr)
+    if found:
+        return 2
+    return demo.run(demo.plan(exchange, data, args.minutes, model, seed=args.seed, open_browser=not args.no_browser,
+                              keep_journal=args.keep_journal))
 
 
 # ---------------------------------------------------------------------- train
@@ -197,7 +227,7 @@ def _run(args, data: Path) -> int:
     name = session_name(started)
     folder = root / name
     info = {"session": name, "client_id": args.client, "exchange": f"{args.host}:{args.port}", "market_data": args.url,
-            "model": {"folder": str(folder_model), "kind": model.kind, "label": model.info["model"],
+            "model": {"folder": str(folder_model.resolve()), "kind": model.kind, "label": model.info["model"],
                       "session": model.info["session"], "out_of_sample": model.info["out_of_sample"]},
             "horizon_s": model.info["horizon_s"], "strategy": strategy.as_dict(), "limits": limits.as_dict(),
             "minutes": args.minutes, "ledger": args.ledger, "started_ns": started}
@@ -323,6 +353,10 @@ def _report(args, data: Path) -> int:
     folder = root / name
     info = json.loads((folder / "run.json").read_text(encoding="utf-8"))
     events = load_events(folder)
+    if not len(events["row"]):
+        print(f"Run {name} has no feature rows: it ended within the trader's {WARMUP_S:g} s warm-up, so there is "
+              "nothing to report.", file=sys.stderr)
+        return 1
     model = LiveModel.load(info["model"]["folder"])
     session = store.load(name)
     info.setdefault("symbols", session.symbols)
@@ -344,9 +378,10 @@ def _report(args, data: Path) -> int:
             tables[key].to_csv(out / f"live_{key}.csv", index=key == "orders")
     state = "HALTED: " + info["halted"] if info.get("halted") else "finished"
     extra = [("Paper against live", shown_comparison(tables["comparison"]),
-              "The same strategy and model: on paper over the training recording, on paper over this run's "
-              "recording, and live. Per trip: what it made, what the mid did, and what getting in and out "
-              "cost, in basis points of the mid when it entered.")]
+              "The same strategy and model: on paper over the training recording (where this machine has "
+              "the model's walk-forward record), on paper over this run's recording, and live. Per trip: what "
+              "it made, what the mid did, and what getting in and out cost, in basis points of the mid when "
+              "it entered.")]
     if len(tables["pauses"]):
         extra.append(("What held the trading thread up", shown_pauses(tables["pauses"]),
                       "Every pause of 10 ms or more on the trading thread, and every garbage collection of 1 ms or "
@@ -355,6 +390,16 @@ def _report(args, data: Path) -> int:
     (folder / "dashboard.html").write_text(render(view), encoding="utf-8")
     print(f"Dashboard: {(folder / 'dashboard.html').resolve()}")
     return 0
+
+
+def training_record(info: dict, data: Path) -> Path | None:
+    """The walk-forward record of a run's model, for paper trading over its training recording: only
+    where this machine has both. The model in models/lightgbm-5s comes without its record, even on a
+    machine that has its recording."""
+    record = Path(info["model"]["folder"]) / "walk_forward"
+    if record.exists() and info["model"]["session"] in LobStore(data / "lob").sessions():
+        return record
+    return None
 
 
 def analyse(events: dict, info: dict, model: LiveModel, session, data: Path) -> dict:
@@ -381,15 +426,17 @@ def analyse(events: dict, info: dict, model: LiveModel, session, data: Path) -> 
     offline = model.predict(replayed.loc[common, FEATURES].to_numpy(dtype=float))
     prediction_gap = float(np.max(np.abs(offline - predictions.loc[common].to_numpy()))) if len(common) else np.nan
 
-    # the same strategy on paper: over the training recording (out-of-sample predictions) and this run's
+    # the same strategy on paper: over the training recording (out-of-sample predictions, where this
+    # machine has them) and over this run's
     from ..models import Experiment
 
-    walk = Experiment.load(Path(info["model"]["folder"]) / "walk_forward")
-    training = LobStore(data / "lob")
     paper_rows = []
     runs = [("paper, this run's recording", LobStore(data / "live").frames(session.name), ModelPredictor(model))]
-    if info["model"]["session"] in training.sessions():
-        runs.insert(0, ("paper, training recording (out of sample)", training.frames(info["model"]["session"]),
+    record = training_record(info, data)
+    if record is not None:
+        walk = Experiment.load(record)
+        training = LobStore(data / "lob").frames(info["model"]["session"])
+        runs.insert(0, ("paper, training recording (out of sample)", training,
                         LookupPredictor(walk.predictions, model.slope, model.intercept)))
     for label, frames, predictor in runs:
         log: list = []

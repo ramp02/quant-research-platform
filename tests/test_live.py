@@ -728,6 +728,45 @@ def test_the_run_command_draws_its_dashboard_off_the_trading_thread_and_cleans_u
     assert gc.get_freeze_count() == 0 and sys.getswitchinterval() == switch    # the process is left as it was
 
 
+def test_a_report_on_a_run_that_ended_within_its_warm_up_says_so(tmp_path, capsys):
+    """A run shorter than the 30 s warm-up logs no feature rows, and its report once failed on them."""
+    model = LiveModel("ridge", list(FEATURES), np.zeros(len(FEATURES)), np.ones(len(FEATURES)), 5.0, 1.0, 0.0,
+                      {"horizon_s": 1.0, "model": "zero", "session": "none", "out_of_sample": {"ic": 0.0}},
+                      coef=np.zeros(len(FEATURES)), bias=0.0)
+    model.save(tmp_path / "live" / "models" / "zero")
+    stop = threading.Event()
+    server, ws_port = serve_market([text for _, text in zero_intelligence_market(0.2, seed=9)], stop)
+    exchange = FakeExchange()
+    try:
+        assert cli.main(["--data", str(tmp_path), "live", "run", "zero", "--minutes", "0.12", "--port",
+                         str(exchange.port), "--url", f"ws://127.0.0.1:{ws_port}", "--api", "http://127.0.0.1:9"]) == 0
+    finally:
+        stop.set()
+        server.shutdown()
+        exchange.close()
+    run = next(f for f in (tmp_path / "live").iterdir() if f.name != "models")
+    capsys.readouterr()
+    assert cli.main(["--data", str(tmp_path), "live", "report", run.name]) == 1
+    assert "warm-up" in capsys.readouterr().err
+
+
+def test_paper_on_the_training_hour_needs_the_models_walk_forward_record(tmp_path):
+    """The model in models/lightgbm-5s comes without its walk-forward record. On a machine that has its
+    training recording all the same (mine), the report must leave that paper run out, not fail."""
+    from quantlab.live.commands import training_record
+
+    (tmp_path / "lob" / "20990101-000000").mkdir(parents=True)
+    (tmp_path / "lob" / "20990101-000000" / "session.json").write_text("{}")
+    model = tmp_path / "models" / "lightgbm-5s"
+    model.mkdir(parents=True)
+    info = {"model": {"folder": str(model), "session": "20990101-000000"}}
+    assert training_record(info, tmp_path) is None                         # its recording, but no record
+    (model / "walk_forward").mkdir()
+    assert training_record(info, tmp_path) == model / "walk_forward"        # both
+    info["model"]["session"] = "20990102-000000"
+    assert training_record(info, tmp_path) is None                         # its record, but no recording
+
+
 def test_the_lag_curve_reads_the_tail_and_a_quiet_feed_points_at_the_exchange():
     from quantlab.live.report import feed_quiet, lag_curve
 

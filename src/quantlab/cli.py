@@ -29,6 +29,7 @@
     quantlab live paper MODEL                            the strategy on a recording, filled on paper
     quantlab live run MODEL --minutes 60                 trade the exchange live, with risk limits
     quantlab live report                                 P&L, execution, paper against live, ledger check
+    quantlab live demo --exchange PATH                   the exchange, its bots and the trader, 5 minutes
 
 ``--data DIR`` (or the ``QUANTLAB_DATA`` environment variable) picks the store; the default is
 ``./data``. ``--source synthetic`` uses generated data, no network needed.

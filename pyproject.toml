@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "quantlab"
 version = "0.1.0"
-description = "ML trading research platform: point-in-time data store, leak-free features, event-driven backtester, walk-forward models, order-book recorder"
+description = "ML trading research platform: point-in-time data store, leak-free features, event-driven backtester, walk-forward models, order-book recorder, live trader"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -20,6 +20,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8,<9", "hypothesis>=6,<6.140"]
 ml = ["lightgbm>=4.3", "torch>=2.2", "mlflow>=3.0"]
+live = ["lightgbm>=4.3"]                 # enough for quantlab live run and live demo
 
 [project.scripts]
 quantlab = "quantlab.cli:main"
